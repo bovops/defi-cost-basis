@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""Тесты для calc_avg_price.py на реалистичных сценариях Zerion API v1."""
+
+import unittest
+from decimal import Decimal
+
+from calc_avg_price import (
+    DEFAULT_ASSET_GROUPS,
+    ZerionClient,
+    calculate_portfolio,
+    merge_raw_transactions,
+    parse_raw_transactions,
+    summarize_debt_and_leverage,
+    summarize_live_positions,
+)
+
+
+WALLET = "0x1111111111111111111111111111111111111111"
+OTHER = "0x9999999999999999999999999999999999999999"
+RELAY_ROUTER = "0x0000000000001ff3684f28c67538d4d072c22734"
+MORPHO_LENDING = "0x2222222222222222222222222222222222222222"
+
+
+def make_tx(
+    tx_hash: str,
+    chain: str,
+    mined_at: str,
+    operation_type: str,
+    transfers: list[dict],
+    fee_usd: str = "0",
+    fee_symbol: str = "ETH",
+    fee_qty: str = "0",
+    status: str = "confirmed",
+    wallet: str = WALLET,
+    app_name: str | None = None,
+    sent_to: str = OTHER,
+) -> dict:
+    attrs: dict = {
+        "hash": tx_hash,
+        "mined_at": mined_at,
+        "status": status,
+        "operation_type": operation_type,
+        "sent_to": sent_to,
+        "sent_from": wallet,
+        "fee": {
+            "value": fee_usd,
+            "fungible_info": {"symbol": fee_symbol},
+            "quantity": {"numeric": fee_qty},
+        },
+        "transfers": transfers,
+    }
+    if app_name:
+        attrs["application_metadata"] = {"name": app_name}
+    return {
+        "_wallet": wallet,
+        "id": tx_hash,
+        "type": "transactions",
+        "attributes": attrs,
+        "relationships": {
+            "chain": {"data": {"type": "chains", "id": chain}},
+        },
+    }
+
+
+def make_transfer(
+    direction: str,
+    symbol: str,
+    qty: str,
+    value_usd: str | None,
+    sender: str = OTHER,
+    recipient: str = WALLET,
+    chain: str = "ethereum",
+    address: str = "",
+    verified: bool = True,
+) -> dict:
+    impls = [{"chain_id": chain, "address": address}] if address else []
+    return {
+        "direction": direction,
+        "sender": sender,
+        "recipient": recipient,
+        "quantity": {"numeric": qty},
+        "value": value_usd,
+        "fungible_info": {
+            "symbol": symbol,
+            "flags": {"verified": verified},
+            "implementations": impls,
+        },
+    }
+
+
+class TestPortfolioCalculation(unittest.TestCase):
+    def test_full_multichain_wrapped_portfolio(self) -> None:
+        raw_txs = [
+            # 1. Стартовый вывод 1.0 WBTC с биржи на Ethereum (рыночная $70k, но реальная $60k через override)
+            make_tx(
+                tx_hash="0xtx1_cex_wbtc",
+                chain="ethereum",
+                mined_at="2026-01-10T10:00:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "WBTC", "1.0", "70000")],
+            ),
+            # 2. Стартовый вывод 10.0 ETH с биржи на Arbitrum по $3,000 ($30,000)
+            make_tx(
+                tx_hash="0xtx2_cex_eth",
+                chain="arbitrum",
+                mined_at="2026-01-11T10:00:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "ETH", "10.0", "30000")],
+            ),
+            # 3. DEX покупка 0.5 cbBTC на Base за 40,000 USDC (газ $2)
+            make_tx(
+                tx_hash="0xtx3_dex_cbbtc",
+                chain="base",
+                mined_at="2026-02-01T12:00:00Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "USDC", "40000", "40000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "cbBTC", "0.5", "39950"),
+                ],
+                fee_usd="2",
+                fee_symbol="ETH",
+                fee_qty="0.0005",
+            ),
+            # 4. Перелив WBTC -> cbBTC (1.0 WBTC -> 0.998 cbBTC)
+            make_tx(
+                tx_hash="0xtx4_wrap_swap",
+                chain="ethereum",
+                mined_at="2026-03-01T12:00:00Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "WBTC", "1.0", "85000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "cbBTC", "0.998", "84830"),
+                ],
+                fee_usd="10",
+                fee_symbol="ETH",
+                fee_qty="0.003",
+            ),
+            # 5. Бридж 0.5 cbBTC с Base -> 0.499 cirBTC на Arc через 15 минут
+            make_tx(
+                tx_hash="0xtx5_bridge_out",
+                chain="base",
+                mined_at="2026-04-01T12:00:00Z",
+                operation_type="send",
+                transfers=[make_transfer("out", "cbBTC", "0.5", "45000", sender=WALLET, recipient=OTHER)],
+                fee_usd="1",
+            ),
+            make_tx(
+                tx_hash="0xtx6_bridge_in",
+                chain="arc",
+                mined_at="2026-04-01T12:15:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "cirBTC", "0.499", "44910")],
+                fee_usd="0",
+            ),
+            # 6. Wrap 4.0 ETH -> 4.0 WETH на Arbitrum
+            make_tx(
+                tx_hash="0xtx7_wrap_eth",
+                chain="arbitrum",
+                mined_at="2026-04-10T10:00:00Z",
+                operation_type="deposit",
+                transfers=[
+                    make_transfer("out", "ETH", "4.0", "14000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "WETH", "4.0", "14000"),
+                ],
+            ),
+            # 7. DeFi депозит 0.499 cirBTC в лендинг на Arc
+            make_tx(
+                tx_hash="0xtx8_defi_deposit",
+                chain="arc",
+                mined_at="2026-04-15T10:00:00Z",
+                operation_type="deposit",
+                transfers=[make_transfer("out", "cirBTC", "0.499", "45000", sender=WALLET, recipient=OTHER)],
+            ),
+            # 8. Кросс-своп 2.0 WETH -> 0.1 cbBTC на Celo по $8,000
+            make_tx(
+                tx_hash="0xtx9_eth_to_btc",
+                chain="celo",
+                mined_at="2026-05-01T10:00:00Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "WETH", "2.0", "8000", sender=WALLET, recipient=OTHER, verified=False),
+                    make_transfer("in", "cbBTC", "0.1", "8000"),
+                ],
+            ),
+            # 9. Failed tx должна быть проигнорирована
+            make_tx(
+                tx_hash="0xtx10_failed",
+                chain="ethereum",
+                mined_at="2026-05-02T10:00:00Z",
+                operation_type="trade",
+                transfers=[make_transfer("in", "WBTC", "5.0", "500000")],
+                status="failed",
+            ),
+        ]
+
+        overrides = {
+            "tx_overrides": {
+                "0xtx1_cex_wbtc": {
+                    "usd_cost": 60000,
+                    "note": "Реальная покупка на CEX",
+                }
+            }
+        }
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, ledger, gas_native, _ = calculate_portfolio(
+            txs=parsed,
+            user_wallets={WALLET},
+            overrides=overrides,
+            include_gas=True,
+        )
+
+        btc = states["BTC"]
+        self.assertEqual(btc.quantity, Decimal("1.597"))
+        self.assertEqual(btc.total_cost_usd, Decimal("108013"))
+        self.assertAlmostEqual(float(btc.avg_price), 108013 / 1.597, places=2)
+
+        eth = states["ETH"]
+        self.assertEqual(eth.quantity, Decimal("8.0"))
+        self.assertEqual(eth.total_cost_usd, Decimal("24000"))
+        self.assertEqual(eth.avg_price, Decimal("3000"))
+        self.assertEqual(eth.realized_pnl_usd, Decimal("2000"))
+        self.assertEqual(gas_native["ETH"], Decimal("0.0035"))
+
+        actions = {r.tx_hash: r.action for r in ledger}
+        self.assertEqual(actions["0xtx1_cex_wbtc"], "BUY_OVERRIDE")
+        self.assertEqual(actions["0xtx2_cex_eth"], "RECEIVE_IN")
+        self.assertEqual(actions["0xtx4_wrap_swap"], "WRAP_SWAP")
+        self.assertEqual(actions["0xtx6_bridge_in"], "BRIDGE")
+        self.assertEqual(actions["0xtx8_defi_deposit"], "DEFI_COLLATERAL")
+
+    def test_relay_cross_chain_swaps_and_defi_edge_cases(self) -> None:
+        raw_txs = [
+            # 1. Relay кросс-чейн покупка: send 1000 USDT0 ($998.00) на Arbitrum -> receive 0.025 cirBTC на Arc (1s)
+            # Плюс более ранняя попытка 60s назад (должна быть проигнорирована в пользу ближайшей 1s)
+            make_tx(
+                tx_hash="0xrelay_old_attempt",
+                chain="arbitrum",
+                mined_at="2026-06-15T10:12:00Z",
+                operation_type="send",
+                sent_to=RELAY_ROUTER,
+                transfers=[make_transfer("out", "USDT0", "1000", "999.00", sender=WALLET, recipient=OTHER)],
+                fee_usd="0.10",
+            ),
+            make_tx(
+                tx_hash="0xrelay_send_usdt0",
+                chain="arbitrum",
+                mined_at="2026-06-15T10:13:00Z",
+                operation_type="send",
+                sent_to=RELAY_ROUTER,
+                transfers=[make_transfer("out", "USDT0", "1000", "998.00", sender=WALLET, recipient=OTHER)],
+                fee_usd="0.10",
+            ),
+            make_tx(
+                tx_hash="0xrelay_recv_cirbtc",
+                chain="arc",
+                mined_at="2026-06-15T10:13:01Z",
+                operation_type="receive",
+                app_name="Relay",
+                transfers=[make_transfer("in", "cirBTC", "0.025", "985.00")],
+                fee_usd="0",
+            ),
+            # 2. Фейковый address-poisoning cbBTC (verified=False, value=None) — должен быть полностью отброшен
+            make_tx(
+                tx_hash="0xfake_cbbtc_spam",
+                chain="base",
+                mined_at="2026-06-15T10:14:00Z",
+                operation_type="send",
+                transfers=[
+                    make_transfer("out", "cbBTC", "0.10", None, sender=WALLET, recipient=OTHER, chain="base", address="0xdead", verified=False)
+                ],
+            ),
+            # 3. Покупка 1.0 ETH + Morpho Supply+Borrow и Repay+Withdraw (не должны считаться продажей/покупкой)
+            make_tx(
+                tx_hash="0xbuy_eth",
+                chain="base",
+                mined_at="2026-06-15T11:00:00Z",
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDC", "3000", "3000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "WETH", "1.0", "3000"),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xmorpho_borrow",
+                chain="base",
+                mined_at="2026-06-15T12:00:00Z",
+                operation_type="trade",
+                sent_to=MORPHO_LENDING,
+                transfers=[
+                    make_transfer("out", "WETH", "1.0", "3000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "USDC", "1500", "1500"),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xmorpho_repay_withdraw",
+                chain="base",
+                mined_at="2026-06-15T13:00:00Z",
+                operation_type="trade",
+                sent_to=MORPHO_LENDING,
+                transfers=[
+                    make_transfer("out", "USDC", "1500", "1500", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "WETH", "1.0", "3500"),
+                ],
+            ),
+            # 4. Aave aToken вывод, ошибочно помеченный Zerion как trade
+            make_tx(
+                tx_hash="0xaave_trade_withdraw",
+                chain="base",
+                mined_at="2026-06-15T14:00:00Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "aEthWETH", "1.0", "3500", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "ETH", "1.0", "3500"),
+                ],
+            ),
+            # 5. Канонический 7-дневный вывод Celo -> Ethereum (burn -> receive через 7 дней)
+            make_tx(
+                tx_hash="0xcelo_burn_exit",
+                chain="celo",
+                mined_at="2026-06-16T10:00:00Z",
+                operation_type="burn",
+                transfers=[make_transfer("out", "WETH", "0.5", "1750", sender=WALLET, recipient=OTHER)],
+            ),
+            make_tx(
+                tx_hash="0xeth_l1_claim",
+                chain="ethereum",
+                mined_at="2026-06-23T10:30:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "WETH", "0.5", "1800")],
+            ),
+            # 6. Relay кросс-чейн продажа: send 0.5 WETH на Ethereum -> receive 2000 USDC на Base
+            make_tx(
+                tx_hash="0xrelay_sell_weth",
+                chain="ethereum",
+                mined_at="2026-06-24T10:00:00Z",
+                operation_type="send",
+                app_name="Relay",
+                transfers=[make_transfer("out", "WETH", "0.5", "2000", sender=WALLET, recipient=OTHER)],
+                fee_usd="2",
+            ),
+            make_tx(
+                tx_hash="0xrelay_recv_usdc",
+                chain="base",
+                mined_at="2026-06-24T10:00:04Z",
+                operation_type="receive",
+                app_name="Relay",
+                transfers=[make_transfer("in", "USDC", "1998", "1998")],
+            ),
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, ledger, _, _ = calculate_portfolio(
+            txs=parsed,
+            user_wallets={WALLET},
+            overrides={},
+            include_gas=True,
+        )
+
+        # BTC: куплен через Relay за $998.00 + $0.10 газ = $998.10 (НЕ $985.00 и НЕ потерян на spam!)
+        btc = states["BTC"]
+        self.assertEqual(btc.quantity, Decimal("0.025"))
+        self.assertEqual(btc.total_cost_usd, Decimal("998.10"))
+
+        # ETH: куплено 1.0 за $3,000 -> Morpho borrow/repay/Aave/7-day bridge сохранили среднюю $3,000
+        # -> Relay продажа 0.5 за $1,998 - $2 газ = $1,996 -> осталось 0.5 ETH по $3,000, PnL = +$496
+        eth = states["ETH"]
+        self.assertEqual(eth.quantity, Decimal("0.5"))
+        self.assertEqual(eth.avg_price, Decimal("3000"))
+        self.assertEqual(eth.realized_pnl_usd, Decimal("496"))
+
+        actions = {r.tx_hash: r.action for r in ledger}
+        self.assertEqual(actions["0xrelay_recv_cirbtc"], "CROSS_CHAIN_BUY")
+        self.assertEqual(actions["0xrelay_sell_weth"], "CROSS_CHAIN_SELL")
+        self.assertEqual(actions["0xmorpho_borrow"], "DEFI_BORROW")
+        self.assertEqual(actions["0xmorpho_repay_withdraw"], "DEFI_REPAY_WITHDRAW")
+        self.assertEqual(actions["0xaave_trade_withdraw"], "DEFI_COLLATERAL")
+        self.assertEqual(actions["0xeth_l1_claim"], "BRIDGE")
+        self.assertNotIn("0xfake_cbbtc_spam", actions)
+
+    def test_lp_deposit_withdraw_and_acquire(self) -> None:
+        raw_txs = [
+            make_tx(
+                tx_hash="0xbuy",
+                chain="base",
+                mined_at="2026-01-01T10:00:00Z",
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDC", "3000", "3000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "ETH", "1.0", "3000"),
+                ],
+            ),
+            # Внесли 1.0 ETH + USDC в Aerodrome V3 LP
+            make_tx(
+                tx_hash="0xlp_in",
+                chain="base",
+                mined_at="2026-01-02T10:00:00Z",
+                operation_type="mint",
+                app_name="Aerodrome V3",
+                transfers=[
+                    make_transfer("out", "ETH", "1.0", "3000", sender=WALLET, recipient=OTHER),
+                    make_transfer("out", "USDC", "2000", "2000", sender=WALLET, recipient=OTHER),
+                ],
+            ),
+            # Вывели 2.0 WETH (1.0 свой + 1.0 сконвертирован из USDC по $2,000)
+            make_tx(
+                tx_hash="0xlp_out",
+                chain="base",
+                mined_at="2026-01-10T10:00:00Z",
+                operation_type="withdraw",
+                app_name="Aerodrome V3",
+                transfers=[make_transfer("in", "WETH", "2.0", "4000")],
+            ),
+        ]
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, _, _, _ = calculate_portfolio(parsed, {WALLET}, {}, include_gas=False)
+        eth = states["ETH"]
+        # 1.0 ETH по $3,000 + 1.0 ETH из LP по $2,000 -> 2.0 ETH по $2,500
+        self.assertEqual(eth.quantity, Decimal("2.0"))
+        self.assertEqual(eth.total_cost_usd, Decimal("5000"))
+        self.assertEqual(eth.avg_price, Decimal("2500"))
+
+    def test_gmx_v2_gm_deposit_and_redeem(self) -> None:
+        raw_txs = [
+            # 1. GMX V2 покупка GM за USDC (+ keeper ETH fee 0.0005, возврат 0.0001 -> чистый газ 0.0004 ETH)
+            make_tx(
+                tx_hash="0xgmx_dep_order",
+                chain="arbitrum",
+                mined_at="2026-11-01T10:00:00Z",
+                operation_type="send",
+                transfers=[
+                    make_transfer("out", "USDC", "4000", "4000", sender=WALLET, recipient=OTHER),
+                    make_transfer("out", "ETH", "0.0005", "1.00", sender=WALLET, recipient=OTHER),
+                ],
+                fee_usd="0.10",
+                fee_symbol="ETH",
+                fee_qty="0.00005",
+            ),
+            make_tx(
+                tx_hash="0xgmx_dep_exec",
+                chain="arbitrum",
+                mined_at="2026-11-01T10:00:03Z",
+                operation_type="receive",
+                transfers=[
+                    make_transfer("in", "GM", "2000", None, verified=False),
+                    make_transfer("in", "ETH", "0.0001", "0.20"),
+                ],
+                fee_usd="0.50",  # оплачено кипером
+                fee_symbol="ETH",
+                fee_qty="0.00025",
+            ),
+            # 2. GMX V2 продажа GM -> получение WETH + USDC (+ keeper ETH fee 0.0003, возврат 0.0002)
+            make_tx(
+                tx_hash="0xgmx_red_order",
+                chain="arbitrum",
+                mined_at="2026-11-10T12:00:03Z",
+                operation_type="send",
+                transfers=[
+                    make_transfer("out", "GM", "2500.00", None, sender=WALLET, recipient=OTHER, verified=False),
+                    make_transfer("out", "ETH", "0.0003", "0.50", sender=WALLET, recipient=OTHER),
+                ],
+                fee_usd="0.05",
+                fee_symbol="ETH",
+                fee_qty="0.00003",
+            ),
+            make_tx(
+                tx_hash="0xgmx_red_exec",
+                chain="arbitrum",
+                mined_at="2026-11-10T12:00:07Z",
+                operation_type="receive",
+                transfers=[
+                    make_transfer("in", "ETH", "0.0002", "0.35"),
+                    make_transfer("in", "USDC", "2000.00", "2000.00"),
+                    make_transfer("in", "WETH", "1.25", "2000.00"),
+                ],
+                fee_usd="0.40",  # оплачено кипером
+                fee_symbol="ETH",
+                fee_qty="0.00020",
+            ),
+        ]
+        # Помечаем keeper tx как отправленные чужим адресом (кипером)
+        raw_txs[1]["attributes"]["sent_from"] = OTHER
+        raw_txs[3]["attributes"]["sent_from"] = OTHER
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, ledger, gas_native, _ = calculate_portfolio(parsed, {WALLET}, {}, include_gas=True)
+
+        eth = states["ETH"]
+        # Получено ровно 1.25 WETH (без dust-возврата 0.0002 ETH), стоимость = 2000.00 + 0.05 (order gas) + 0.15 (net keeper) = 2000.20
+        self.assertEqual(eth.quantity, Decimal("1.25"))
+        self.assertEqual(eth.total_cost_usd, Decimal("2000.20"))
+        self.assertEqual(len(ledger), 1)
+        self.assertEqual(ledger[0].action, "GMX_REDEEM")
+        self.assertIn("0xgmx_red_", ledger[0].note)
+        # Потрачено ETH на газ: 0.00005 + 0.0004 (dep keeper) + 0.00003 + 0.0001 (red keeper) = 0.00058
+        self.assertEqual(gas_native["ETH"], Decimal("0.00058"))
+
+    def test_incremental_fetch_and_merge(self) -> None:
+        # Имитируем 2 страницы API (от новых к старым):
+        # стр. 1: 2 новые транзакции + 10 уже известных -> клиент должен остановиться на стр. 1 и не запрашивать стр. 2
+        known_txs = [
+            make_tx(f"0xold_{i}", "base", f"2026-12-01T10:{i:02d}:00Z", "receive", [])
+            for i in range(10)
+        ]
+        new_txs = [
+            make_tx("0xnew_2", "base", "2026-12-08T12:00:00Z", "trade", []),
+            make_tx("0xnew_1", "arc", "2026-12-08T11:00:00Z", "receive", []),
+        ]
+        page1 = {
+            "data": new_txs + list(reversed(known_txs)),
+            "links": {"next": "https://api.zerion.io/v1/page2"},
+        }
+
+        calls: list[str] = []
+        client = ZerionClient(api_key="test_key")
+
+        def fake_get_json(url: str) -> dict:
+            calls.append(url)
+            if "page2" in url:
+                raise AssertionError("Не должен запрашивать 2-ю страницу после 10 известных транзакций!")
+            return page1
+
+        client._get_json = fake_get_json  # type: ignore[method-assign]
+        known_keys = {("base", f"0xold_{i}") for i in range(10)}
+        fetched = client.fetch_transactions(WALLET, ["base", "arc"], known_keys=known_keys)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(fetched), 12)
+
+        # Проверяем merge: 10 старых + 2 новых = 12, added_count = 2
+        merged, added = merge_raw_transactions(known_txs, fetched)
+        self.assertEqual(added, 2)
+        self.assertEqual(len(merged), 12)
+        # Сортировка от новых к старым
+        self.assertEqual(merged[0]["attributes"]["hash"], "0xnew_2")
+
+    def test_lp_fee_claim_zero_cost_and_market_mode(self) -> None:
+        nft_in = {"direction": "in", "nft_info": {"name": "#12345 NFT"}}
+        nft_out = {"direction": "out", "nft_info": {"name": "#12345 NFT"}}
+        raw_txs = [
+            make_tx(
+                tx_hash="0xbuy",
+                chain="arbitrum",
+                mined_at="2026-01-01T10:00:00Z",
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDC", "3000", "3000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "ETH", "1.0", "3000"),
+                ],
+            ),
+            # Claim LP fees (NFT round-trip, app=None)
+            make_tx(
+                tx_hash="0xlp_fee_nft",
+                chain="arbitrum",
+                mined_at="2026-05-10T10:00:00Z",
+                operation_type="receive",
+                transfers=[
+                    nft_in,
+                    nft_out,
+                    make_transfer("in", "ETH", "0.25", "500"),
+                    make_transfer("in", "USDT0", "0.15", "0.15"),
+                ],
+            ),
+            # Claim LP fees на Aerodrome V3 (op=trade без исходящих токенов)
+            make_tx(
+                tx_hash="0xlp_fee_aero",
+                chain="base",
+                mined_at="2026-05-10T10:05:00Z",
+                operation_type="trade",
+                app_name="Aerodrome V3",
+                transfers=[make_transfer("in", "ETH", "0.25", "500")],
+            ),
+        ]
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+
+        # По умолчанию (себестоимость дохода $0): 1.5 ETH за $3,000 -> средняя $2,000
+        states_zero, ledger_zero, _, _ = calculate_portfolio(
+            parsed, {WALLET}, {}, include_gas=False, yield_at_market=False
+        )
+        self.assertEqual(states_zero["ETH"].quantity, Decimal("1.5"))
+        self.assertEqual(states_zero["ETH"].total_cost_usd, Decimal("3000"))
+        self.assertEqual(states_zero["ETH"].avg_price, Decimal("2000"))
+        self.assertEqual(states_zero["ETH"].total_yield_qty, Decimal("0.5"))
+        actions = {r.tx_hash: r.action for r in ledger_zero}
+        self.assertEqual(actions["0xlp_fee_nft"], "LP_FEE_CLAIM")
+        self.assertEqual(actions["0xlp_fee_aero"], "LP_FEE_CLAIM")
+
+        # В режиме --yield-at-market: 1.5 ETH за $4,000
+        states_mkt, _, _, _ = calculate_portfolio(
+            parsed, {WALLET}, {}, include_gas=False, yield_at_market=True
+        )
+        self.assertEqual(states_mkt["ETH"].total_cost_usd, Decimal("4000"))
+
+    def test_debt_ltv_borrow_interest_and_collateral_repay(self) -> None:
+        raw_txs = [
+            # Покупка 10 ETH по $3,000 ($30,000)
+            make_tx(
+                tx_hash="0xbuy",
+                chain="celo",
+                mined_at="2026-01-01T10:00:00Z",
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDT", "30000", "30000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "WETH", "10.0", "30000"),
+                ],
+            ),
+            # Займ 10,000 USDT в Aave V3 на Celo
+            make_tx(
+                tx_hash="0xborrow",
+                chain="celo",
+                mined_at="2026-01-02T10:00:00Z",
+                operation_type="receive",
+                app_name="AAVE V3",
+                transfers=[
+                    make_transfer("in", "USDT", "10000", "10000"),
+                    make_transfer("in", "variableDebtCelUSDT", "10000", None, verified=False),
+                ],
+            ),
+            # Погашение 3,000 USDT долга залогом (2.0 aCelWETH)
+            make_tx(
+                tx_hash="0xcol_repay",
+                chain="celo",
+                mined_at="2026-06-01T10:00:00Z",
+                operation_type="send",
+                app_name="AAVE V3",
+                transfers=[
+                    make_transfer("out", "aCelWETH", "2.0", None, sender=WALLET, recipient=OTHER, verified=False),
+                    make_transfer("out", "variableDebtCelUSDT", "3000", None, sender=WALLET, recipient=OTHER, verified=False),
+                ],
+            ),
+        ]
+        raw_positions = [
+            {
+                "attributes": {
+                    "position_type": "deposit",
+                    "protocol": "Aave V3",
+                    "price": 1500,
+                    "value": 12000,
+                    "quantity": {"numeric": "8.0"},
+                    "fungible_info": {"symbol": "WETH", "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": "celo"}}},
+            },
+            {
+                "attributes": {
+                    "position_type": "loan",
+                    "protocol": "Aave V3",
+                    "price": 1,
+                    "value": 7250,
+                    "quantity": {"numeric": "7250"},
+                    "fungible_info": {"symbol": "USDT", "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": "celo"}}},
+            },
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, ledger, _, lending_contracts = calculate_portfolio(parsed, {WALLET}, {}, include_gas=False)
+
+        # Остаток ETH = 10 - 2 = 8 ETH по $3,000, реализованный PnL по 2 ETH = 3,000 - 6,000 = -3,000
+        self.assertEqual(states["ETH"].quantity, Decimal("8.0"))
+        self.assertEqual(states["ETH"].avg_price, Decimal("3000"))
+        self.assertEqual(states["ETH"].realized_pnl_usd, Decimal("-3000"))
+        self.assertEqual(ledger[-1].action, "COLLATERAL_REPAY")
+
+        debt = summarize_debt_and_leverage(parsed, raw_positions, lending_contracts)
+        self.assertEqual(debt["gross_assets_usd"], Decimal("12000"))
+        self.assertEqual(debt["total_debt_usd"], Decimal("7250"))
+        self.assertEqual(debt["net_equity_usd"], Decimal("4750"))
+        # Заняли 10,000, погасили 3,000 -> тело 7,000; текущий долг 7,250 -> проценты 250
+        self.assertEqual(debt["total_interest_est_usd"], Decimal("250"))
+        self.assertEqual(len(debt["active_debt_markets"]), 1)
+        self.assertAlmostEqual(float(debt["active_debt_markets"][0]["ltv_pct"]), 7250 / 12000 * 100, places=2)
+
+    def test_live_positions_aggregation(self) -> None:
+        raw_positions = [
+            {
+                "attributes": {
+                    "position_type": "wallet",
+                    "protocol": None,
+                    "price": 90000,
+                    "value": 90000,
+                    "quantity": {"numeric": "1.0"},
+                    "fungible_info": {"symbol": "cbBTC", "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": "base"}}},
+            },
+            {
+                "attributes": {
+                    "position_type": "deposit",
+                    "protocol": "morpho",
+                    "price": 90000,
+                    "value": 45000,
+                    "quantity": {"numeric": "0.5"},
+                    "fungible_info": {"symbol": "cirBTC", "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": "arc"}}},
+            },
+        ]
+        live_qty, spot, breakdown = summarize_live_positions(
+            raw_positions, DEFAULT_ASSET_GROUPS, {}
+        )
+        self.assertEqual(live_qty["BTC"], Decimal("1.5"))
+        self.assertEqual(spot["BTC"], Decimal("90000"))
+        self.assertEqual(len(breakdown), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

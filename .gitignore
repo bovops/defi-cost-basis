@@ -1,0 +1,14 @@
+# Локальные секреты, адреса и личная история транзакций
+.env
+overrides.json
+zerion_cache.json
+*.cache.json
+ledger.csv
+*.csv
+
+# Python / OS
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store

@@ -1,0 +1,19 @@
+{
+  "extra_symbols": {
+    "TBTC": "BTC",
+    "BTCB": "BTC"
+  },
+  "contract_addresses": {
+    "0x171a4217b86a807a64eb94757db6849fb4bdbaa0": "BTC"
+  },
+  "tx_overrides": {
+    "0xexample_cex_withdrawal_tx_hash_replace_me": {
+      "usd_cost": 15000.00,
+      "note": "Стартовый вывод с биржи (реальная сумма покупки на CEX)"
+    },
+    "0xexample_ignore_tx_hash_replace_me": {
+      "action": "ignore",
+      "note": "Игнорировать транзакцию"
+    }
+  }
+}

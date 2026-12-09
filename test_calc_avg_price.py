@@ -6,13 +6,16 @@ from decimal import Decimal
 
 from calc_avg_price import (
     DEFAULT_ASSET_GROUPS,
+    AssetState,
     ZerionClient,
     calculate_portfolio,
     chains_for_wallet,
+    discover_auto_symbols,
     is_solana_wallet,
     merge_raw_transactions,
     normalize_id,
     parse_raw_transactions,
+    select_top_assets,
     summarize_debt_and_leverage,
     summarize_live_positions,
 )
@@ -891,6 +894,66 @@ class TestPortfolioCalculation(unittest.TestCase):
         self.assertEqual(debt["active_debt_markets"][0]["protocol"], "Jupiter Lend*")
         self.assertEqual(debt["active_debt_markets"][0]["ltv_pct"], Decimal("62.5"))
         self.assertEqual(debt["total_interest_est_usd"], Decimal("0"))
+
+    def test_auto_discovery_and_top_by_cost_basis(self) -> None:
+        raw_positions = [
+            {
+                "attributes": {
+                    "position_type": "wallet",
+                    "value": 5000,
+                    "fungible_info": {"symbol": "LINK", "flags": {"verified": True}},
+                },
+            },
+            {
+                "attributes": {
+                    "position_type": "wallet",
+                    "value": 500,
+                    "fungible_info": {"symbol": "USDC", "flags": {"verified": True}},
+                },
+            },
+            {
+                "attributes": {
+                    "position_type": "deposit",
+                    "value": 2000,
+                    "fungible_info": {"symbol": "aEthWETH", "flags": {"verified": False}},
+                },
+            },
+            {
+                "attributes": {
+                    "position_type": "wallet",
+                    "value": 2,
+                    "fungible_info": {"symbol": "DUST", "flags": {"verified": True}},
+                },
+            },
+            {
+                "attributes": {
+                    "position_type": "loan",
+                    "value": 1000,
+                    "fungible_info": {"symbol": "AAVE", "flags": {"verified": True}},
+                },
+            },
+        ]
+
+        expanded = discover_auto_symbols(raw_positions, [], DEFAULT_ASSET_GROUPS, min_discovery_usd=Decimal("10"))
+        self.assertIn("LINK", expanded)
+        self.assertNotIn("USDC", expanded)      # стейблкоин исключен
+        self.assertNotIn("AETHWETH", expanded)  # aToken исключен
+        self.assertNotIn("DUST", expanded)      # ниже порога discovery
+        self.assertNotIn("AAVE", expanded)      # loan не считается активом
+
+        states = {
+            "BTC": AssetState(asset="BTC", quantity=Decimal("1"), total_cost_usd=Decimal("50000")),
+            "ETH": AssetState(asset="ETH", quantity=Decimal("20"), total_cost_usd=Decimal("60000")),
+            "LINK": AssetState(asset="LINK", quantity=Decimal("300"), total_cost_usd=Decimal("4000")),
+            "TINY": AssetState(asset="TINY", quantity=Decimal("5"), total_cost_usd=Decimal("50")),
+        }
+        live_qty = {"BTC": Decimal("1"), "ETH": Decimal("20"), "LINK": Decimal("300"), "TINY": Decimal("5")}
+        spot = {"BTC": Decimal("70000"), "ETH": Decimal("2000"), "LINK": Decimal("15"), "TINY": Decimal("10")}
+
+        # По умолчанию (top=2, min_usd=100): сортировка по себестоимости (ETH $60k > BTC $50k > LINK $4k), TINY < $100 скрыт
+        selected, hidden = select_top_assets(states, live_qty, spot, top_n=2, min_usd=Decimal("100"))
+        self.assertEqual(selected, ["ETH", "BTC"])
+        self.assertEqual(hidden, ["LINK", "TINY"])
 
     def test_live_positions_aggregation(self) -> None:
         raw_positions = [

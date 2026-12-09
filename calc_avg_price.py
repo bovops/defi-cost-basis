@@ -137,14 +137,31 @@ STABLECOIN_SYMBOLS = {
     "USDT0",
     "DAI",
     "USDS",
+    "SUSDS",
+    "SDAI",
     "GHO",
     "RLUSD",
     "CUSD",
     "AXLUSDC",
     "USDBC",
     "EURC",
+    "EURE",
     "USAT",
+    "USDE",
+    "SUSDE",
+    "WSTUSR",
+    "USR",
+    "APXUSD",
+    "FDUSD",
+    "PYUSD",
+    "TUSD",
+    "FRAX",
+    "CRVUSD",
+    "LUSD",
 }
+
+EXCLUDED_AUTO_PREFIXES = ("PT-", "YT-", "SY-", "LP-", "UNI-V2", "SLP")
+ATOKEN_GENERIC_RE = re.compile(r"^a(Eth|Bas|Arb|Cel|Opt|Pol|Avax|Gno|Met|Scr|Lin|Zks|Pla)[A-Z]")
 
 DEBT_TOKEN_RE = re.compile(
     r"^(?:variable|stable)Debt[A-Za-z]*?(USDC|USDT0?|DAI|USDS|GHO|RLUSD|CUSD|EURC)(?:n|e)?$",
@@ -947,6 +964,85 @@ def detect_cross_chain_swaps(
             }
 
     return swap_map
+
+
+def is_excluded_auto_symbol(symbol: str) -> bool:
+    """
+    Токены, которые НЕ должны автоматически становиться отдельными активами портфеля
+    (стейблкоины, долговые токены, aToken-квитанции Aave, GMX GM, Pendle PT/YT).
+    """
+    s = (symbol or "").strip()
+    if not s:
+        return True
+    u = s.upper()
+    if u in STABLECOIN_SYMBOLS:
+        return True
+    if is_gm_token(s):
+        return True
+    if debt_token_stable_symbol(s) is not None or "DEBT" in u:
+        return True
+    if aave_atoken_base_asset(s) is not None or ATOKEN_GENERIC_RE.match(s):
+        return True
+    if u.startswith(EXCLUDED_AUTO_PREFIXES):
+        return True
+    return False
+
+
+def discover_auto_symbols(
+    raw_positions: list[dict[str, Any]],
+    raw_txs: list[dict[str, Any]],
+    symbol_map: dict[str, str],
+    min_discovery_usd: Decimal = Decimal("10"),
+) -> dict[str, str]:
+    """
+    Автоматически расширяет symbol_map верифицированными не-стейблкоин токенами,
+    которые присутствуют в текущих позициях (или в известных неиндексируемых лендингах),
+    чтобы скрипт работал для любого портфеля без ручного редактирования списка токенов.
+    """
+    expanded = dict(symbol_map)
+
+    for item in raw_positions:
+        attrs = item.get("attributes") or {}
+        pos_type = (attrs.get("position_type") or "wallet").lower()
+        if pos_type == "loan":
+            continue
+        finfo = attrs.get("fungible_info") or {}
+        symbol = (finfo.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        u = symbol.upper()
+        if u in expanded or is_excluded_auto_symbol(symbol):
+            continue
+        flags = finfo.get("flags") or {}
+        verified = bool(flags.get("verified", True)) if isinstance(flags, dict) else True
+        val = to_decimal(attrs.get("value"))
+        if not verified and val <= ZERO:
+            continue
+        if val >= min_discovery_usd:
+            expanded[u] = u
+
+    # Также проверяем активы, внесенные в известные неиндексируемые лендинги (например, Solana Jupiter/Kamino Lend)
+    for item in raw_txs:
+        attrs = item.get("attributes") or {}
+        if attrs.get("status") != "confirmed":
+            continue
+        for tr in attrs.get("transfers") or []:
+            rec = normalize_id(tr.get("recipient") or "")
+            snd = normalize_id(tr.get("sender") or "")
+            if rec not in KNOWN_LENDING_CONTRACTS and snd not in KNOWN_LENDING_CONTRACTS:
+                continue
+            finfo = tr.get("fungible_info") or {}
+            symbol = (finfo.get("symbol") or "").strip()
+            if not symbol:
+                continue
+            u = symbol.upper()
+            if u in expanded or is_excluded_auto_symbol(symbol):
+                continue
+            val = to_decimal(tr.get("value"))
+            if val >= min_discovery_usd:
+                expanded[u] = u
+
+    return expanded
 
 
 def is_gm_token(symbol: str) -> bool:
@@ -2321,6 +2417,46 @@ def write_ledger_csv(path: Path, rows: list[LedgerRow]) -> None:
             )
 
 
+def select_top_assets(
+    states: dict[str, AssetState],
+    live_qty: dict[str, Decimal] | None,
+    spot_prices: dict[str, Decimal] | None,
+    top_n: int = 10,
+    min_usd: Decimal = Decimal("100"),
+) -> tuple[list[str], list[str]]:
+    """
+    Отбирает активы для отображения в итогах портфеля:
+    - фильтрует по порогу max(себестоимость остатка, текущая стоимость) >= min_usd;
+    - сортирует по убыванию текущей себестоимости остатка (затем по текущей стоимости);
+    - оставляет не более top_n (если top_n > 0).
+    Возвращает (selected_bases, hidden_bases).
+    """
+    all_bases = set(states.keys()) | (set(live_qty.keys()) if live_qty else set())
+    scored: list[tuple[Decimal, Decimal, str]] = []
+    hidden: list[str] = []
+
+    for base in sorted(all_bases):
+        st = states.get(base, AssetState(asset=base))
+        actual = (live_qty or {}).get(base, ZERO)
+        spot = (spot_prices or {}).get(base, ZERO)
+        current_val = (actual * spot) if (actual > ZERO and spot > ZERO) else ZERO
+        cost_basis = st.total_cost_usd
+        relevance = max(cost_basis, current_val)
+
+        if relevance < min_usd or (st.quantity <= ZERO and actual <= ZERO and min_usd == ZERO):
+            if st.quantity > ZERO or actual > ZERO or st.total_bought_qty > ZERO:
+                hidden.append(base)
+            continue
+        scored.append((cost_basis, current_val, base))
+
+    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    if top_n > 0 and len(scored) > top_n:
+        hidden.extend(x[2] for x in scored[top_n:])
+        scored = scored[:top_n]
+
+    return [x[2] for x in scored], sorted(set(hidden))
+
+
 def print_report(
     states: dict[str, AssetState],
     ledger: list[LedgerRow],
@@ -2330,14 +2466,31 @@ def print_report(
     live_breakdown: list[dict[str, Any]] | None = None,
     debt_summary: dict[str, Any] | None = None,
     stale_price_bases: set[str] | None = None,
+    top_n: int = 10,
+    min_usd: Decimal = Decimal("100"),
 ) -> None:
+    ordered_bases, hidden_bases = select_top_assets(
+        states=states,
+        live_qty=live_qty,
+        spot_prices=spot_prices,
+        top_n=top_n,
+        min_usd=min_usd,
+    )
+
+    filter_parts = []
+    if top_n > 0:
+        filter_parts.append(f"топ-{top_n} по себестоимости")
+    if min_usd > ZERO:
+        filter_parts.append(f"порог >= ${min_usd:,.0f}")
+    subtitle = f" ({', '.join(filter_parts)})" if filter_parts else ""
+
     print("\n" + "=" * 72)
-    print("ИТОГИ ПОРТФЕЛЯ (средневзвешенная цена входа с учетом всех оберток)")
+    print(f"ИТОГИ ПОРТФЕЛЯ{subtitle}")
     print("=" * 72)
 
-    all_bases = set(states.keys()) | (set(live_qty.keys()) if live_qty else set())
-    preferred_order = ("BTC", "ETH", "GOLD", "SOL", "JLP")
-    ordered_bases = [b for b in preferred_order if b in all_bases] + sorted(all_bases - set(preferred_order))
+    if not ordered_bases:
+        print(f"\n  Нет активов с себестоимостью или стоимостью >= ${min_usd:,.0f}.")
+        print("  Попробуйте запустить с --min-usd 0.")
 
     for base in ordered_bases:
         st = states.get(base, AssetState(asset=base))
@@ -2378,11 +2531,20 @@ def print_report(
                 print(f"  Текущая стоимость:      ${current_val:,.2f}")
                 print(f"  Нереализованный PnL:    ${unrealized:+,.2f} ({pnl_pct:+.2f}%)")
 
+    if hidden_bases:
+        print(
+            f"\n  Скрыто активов вне топ-{top_n} или ниже ${min_usd:,.0f}: "
+            f"{', '.join(hidden_bases)} (флаги --top / --min-usd 0)."
+        )
+
     if live_breakdown:
+        selected_set = set(ordered_bases)
+        rank_index = {b: idx for idx, b in enumerate(ordered_bases)}
+        shown_breakdown = [r for r in live_breakdown if r["base"] in selected_set] if ordered_bases else live_breakdown
         print("\n" + "-" * 72)
         print("ТЕКУЩИЕ БАЛАНСЫ ПО ОБЕРТКАМ И СЕТЯМ (из Zerion Positions)")
         print("-" * 72)
-        for row in sorted(live_breakdown, key=lambda r: (r["base"], r["chain"], r["symbol"])):
+        for row in sorted(shown_breakdown, key=lambda r: (rank_index.get(r["base"], 999), r["chain"], r["symbol"])):
             print(
                 f"  {row['base']:<4} | {row['chain']:<10} | {row['symbol']:<8} | "
                 f"{row['protocol']:<14} | {row['qty']:>14.8f} | ${row['value_usd']:>11,.2f}"
@@ -2558,6 +2720,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Оценивать доход с LP (LP_FEE_CLAIM) по рыночной цене на момент клейма вместо $0",
     )
     p.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Сколько крупнейших активов по себестоимости показывать в итогах (по умолчанию: 10; 0 — без ограничения)",
+    )
+    p.add_argument(
+        "--min-usd",
+        type=str,
+        default="100",
+        help="Минимальная себестоимость или текущая стоимость актива в USD для показа (по умолчанию: 100)",
+    )
+    p.add_argument(
+        "--no-auto-assets",
+        action="store_true",
+        help="Отключить авто-обнаружение доп. токенов из позиций (считать только встроенные группы и overrides.json)",
+    )
+    p.add_argument(
         "--bridge-window",
         type=int,
         default=120,
@@ -2727,6 +2906,16 @@ def main() -> int:
         and (all_chains_mode or ((((p.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "").lower() in chain_set))
     ]
 
+    min_usd = max(ZERO, to_decimal(args.min_usd, Decimal("100")))
+    if not args.no_auto_assets:
+        discovery_floor = min(min_usd, Decimal("10")) if min_usd > ZERO else Decimal("1")
+        symbol_map = discover_auto_symbols(
+            raw_positions=filtered_positions,
+            raw_txs=filtered_txs,
+            symbol_map=symbol_map,
+            min_discovery_usd=discovery_floor,
+        )
+
     parsed_txs = parse_raw_transactions(filtered_txs, symbol_map, contract_map)
     states, ledger, gas_spent_native, discovered_lending_contracts = calculate_portfolio(
         txs=parsed_txs,
@@ -2810,6 +2999,8 @@ def main() -> int:
         live_breakdown=live_breakdown if filtered_positions else None,
         debt_summary=debt_summary,
         stale_price_bases=stale_price_bases,
+        top_n=args.top,
+        min_usd=min_usd,
     )
     return 0
 

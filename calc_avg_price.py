@@ -36,6 +36,8 @@ DEFAULT_ASSET_GROUPS: dict[str, str] = {
     "WBTC": "BTC",
     "CBBTC": "BTC",
     "CIRBTC": "BTC",
+    "TBTC": "BTC",
+    "ZBTC": "BTC",
     # ETH wrappers
     "ETH": "ETH",
     "WETH": "ETH",
@@ -43,6 +45,11 @@ DEFAULT_ASSET_GROUPS: dict[str, str] = {
     "XAUT": "GOLD",
     "XAUT0": "GOLD",
     "PAXG": "GOLD",
+    # Solana wrappers
+    "SOL": "SOL",
+    "WSOL": "SOL",
+    # Jupiter Perps LP
+    "JLP": "JLP",
 }
 
 KNOWN_LENDING_APPS = {
@@ -61,6 +68,20 @@ KNOWN_LP_APPS = {
     "uniswap v2",
     "uniswap v3",
     "uniswap v4",
+    "raydium",
+}
+
+# Публичные адреса DeFi-хранилищ/программ (особенно актуально для Solana, где Zerion ставит app=None)
+KNOWN_LENDING_CONTRACTS: dict[str, str] = {
+    "7s1da8DduuBFqGra5bJBjpnvL5E9mGzCuMk1Qkh4or2Z": "Jupiter Lend",
+    "jupr81YtYssSyPt8jbnGuiWon5f6x9TcDEFxYe3Bdzi": "Jupiter Lend",
+    "9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo": "Kamino Lend",
+    "B9spsrMK6pJicYtukaZzDyzsUQLgc3jbx5gHVwdDxb6y": "Kamino Lend",
+}
+
+KNOWN_LP_CONTRACTS: dict[str, str] = {
+    "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK": "Raydium",
+    "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv": "Raydium",
 }
 
 KNOWN_CROSS_CHAIN_APPS = {
@@ -133,6 +154,27 @@ DEBT_TOKEN_RE = re.compile(
 ZERO = Decimal("0")
 
 
+def is_evm_hex(value: str) -> bool:
+    s = value.strip()
+    return s.startswith(("0x", "0X"))
+
+
+def is_solana_wallet(address: str) -> bool:
+    """EVM-адреса начинаются с 0x; Base58-адреса Solana регистрозависимы (32-44 символа)."""
+    s = address.strip()
+    return bool(s) and not is_evm_hex(s)
+
+
+def normalize_id(value: str) -> str:
+    """
+    Нормализует адреса, хеши транзакций и контракты:
+    - EVM (0x...): приводит к нижнему регистру.
+    - Solana (Base58): сохраняет исходный регистр (он критичен для API и сравнения).
+    """
+    s = (value or "").strip()
+    return s.lower() if is_evm_hex(s) else s
+
+
 def to_decimal(value: Any, default: Decimal = ZERO) -> Decimal:
     if value is None or value == "":
         return default
@@ -203,6 +245,7 @@ class TransferItem:
     recipient: str
     contract_address: str
     verified: bool = True
+    fungible_id: str = ""
 
 
 @dataclass
@@ -347,11 +390,11 @@ class ZerionClient:
             should_stop = False
 
             for item in items:
-                item["_wallet"] = wallet.lower()
+                item["_wallet"] = normalize_id(wallet)
                 all_items.append(item)
                 if known_keys:
                     attrs = item.get("attributes") or {}
-                    tx_hash = (attrs.get("hash") or item.get("id") or "").lower()
+                    tx_hash = normalize_id(attrs.get("hash") or item.get("id") or "")
                     chain = (((item.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "unknown").lower()
                     if (chain, tx_hash) in known_keys:
                         consecutive_known += 1
@@ -381,10 +424,26 @@ class ZerionClient:
 
         return all_items
 
+    def fetch_fungible_price(self, fungible_id: str) -> Decimal | None:
+        """Получает актуальную spot-цену токена по его Zerion fungible_id."""
+        if not fungible_id:
+            return None
+        url = f"{ZERION_API_BASE}/fungibles/{urllib.parse.quote(fungible_id)}?currency=usd"
+        try:
+            payload = self._get_json(url)
+            price = (((payload.get("data") or {}).get("attributes") or {}).get("market_data") or {}).get("price")
+            val = to_decimal(price)
+            return val if val > ZERO else None
+        except Exception as exc:
+            print(f"  [Zerion API] Не удалось получить цену fungible {fungible_id}: {exc}", file=sys.stderr)
+            return None
+
     def fetch_positions(self, wallet: str, chains: list[str] | None) -> list[dict[str, Any]]:
+        # Для Solana Zerion API пока поддерживает только filter[positions]=only_simple (без complex DeFi-позиций)
+        positions_filter = "only_simple" if is_solana_wallet(wallet) else "no_filter"
         params: dict[str, str] = {
             "currency": "usd",
-            "filter[positions]": "no_filter",
+            "filter[positions]": positions_filter,
             "filter[trash]": "only_non_trash",
             "page[size]": "100",
         }
@@ -399,13 +458,27 @@ class ZerionClient:
             payload = self._get_json(url)
             items = payload.get("data") or []
             for item in items:
-                item["_wallet"] = wallet.lower()
+                item["_wallet"] = normalize_id(wallet)
             all_items.extend(items)
             url = (payload.get("links") or {}).get("next")
             if url:
                 time.sleep(0.2)
 
         return all_items
+
+    def fetch_fungible_price(self, fungible_id: str) -> Decimal | None:
+        """Получает актуальную spot-цену токена по его Zerion fungible_id."""
+        if not fungible_id:
+            return None
+        url = f"{ZERION_API_BASE}/fungibles/{urllib.parse.quote(fungible_id)}?currency=usd"
+        try:
+            payload = self._get_json(url)
+            price = (((payload.get("data") or {}).get("attributes") or {}).get("market_data") or {}).get("price")
+            val = to_decimal(price)
+            return val if val > ZERO else None
+        except Exception as exc:
+            print(f"  [Zerion API] Не удалось получить цену fungible {fungible_id}: {exc}", file=sys.stderr)
+            return None
 
 
 def resolve_base_asset(
@@ -415,7 +488,7 @@ def resolve_base_asset(
     contract_map: dict[str, str],
 ) -> str | None:
     if contract_address:
-        mapped = contract_map.get(contract_address.lower())
+        mapped = contract_map.get(normalize_id(contract_address))
         if mapped:
             return mapped
     return symbol_map.get(symbol.upper())
@@ -433,9 +506,9 @@ def parse_raw_transactions(
         if attrs.get("status") != "confirmed":
             continue
 
-        tx_hash = (attrs.get("hash") or item.get("id") or "").lower()
+        tx_hash = normalize_id(attrs.get("hash") or item.get("id") or "")
         chain = (((item.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "unknown").lower()
-        wallet = (item.get("_wallet") or "").lower()
+        wallet = normalize_id(item.get("_wallet") or attrs.get("address") or "")
         mined_at_str = attrs.get("mined_at")
         if not tx_hash or not mined_at_str:
             continue
@@ -447,8 +520,8 @@ def parse_raw_transactions(
         op_type = (attrs.get("operation_type") or "unknown").lower()
         app_meta = attrs.get("application_metadata") or {}
         app_name = str(app_meta.get("name") or "").strip() if isinstance(app_meta, dict) else ""
-        sent_to = (attrs.get("sent_to") or "").lower()
-        sent_from = (attrs.get("sent_from") or "").lower()
+        sent_to = normalize_id(attrs.get("sent_to") or "")
+        sent_from = normalize_id(attrs.get("sent_from") or "")
 
         fee_obj = attrs.get("fee") or {}
         # Учитываем комиссию за газ только если транзакцию отправил сам кошелек пользователя
@@ -489,7 +562,7 @@ def parse_raw_transactions(
             contract_address = ""
             for impl in finfo.get("implementations") or []:
                 if (impl.get("chain_id") or "").lower() == chain and impl.get("address"):
-                    contract_address = str(impl["address"]).lower()
+                    contract_address = normalize_id(str(impl["address"]))
                     break
 
             flags = finfo.get("flags") or {}
@@ -520,10 +593,11 @@ def parse_raw_transactions(
                     quantity=qty,
                     value_usd=value_usd,
                     price_usd=price_usd,
-                    sender=(tr.get("sender") or "").lower(),
-                    recipient=(tr.get("recipient") or "").lower(),
+                    sender=normalize_id(tr.get("sender") or ""),
+                    recipient=normalize_id(tr.get("recipient") or ""),
                     contract_address=contract_address,
                     verified=verified,
+                    fungible_id=str(finfo.get("id") or "").strip(),
                 )
             )
 
@@ -603,6 +677,25 @@ def is_repay_and_withdraw_tx(tx: ParsedTx) -> bool:
     return Decimal("0.05") <= ratio <= Decimal("0.82")
 
 
+def tx_matched_contract_label(tx: ParsedTx, contract_labels: dict[str, str]) -> str | None:
+    if tx.sent_to and tx.sent_to in contract_labels:
+        return contract_labels[tx.sent_to]
+    if tx.sent_from and tx.sent_from in contract_labels:
+        return contract_labels[tx.sent_from]
+    for t in tx.transfers:
+        if t.recipient and t.recipient in contract_labels:
+            return contract_labels[t.recipient]
+        if t.sender and t.sender in contract_labels:
+            return contract_labels[t.sender]
+    return None
+
+
+def tx_touches_any_address(tx: ParsedTx, addresses: set[str]) -> bool:
+    if tx.sent_to in addresses or tx.sent_from in addresses:
+        return True
+    return any(t.recipient in addresses or t.sender in addresses for t in tx.transfers)
+
+
 def detect_cross_chain_bridges(
     txs: list[ParsedTx],
     max_window_minutes: int = 120,
@@ -621,7 +714,7 @@ def detect_cross_chain_bridges(
             continue
         if tx.has_nft_in or tx.has_nft_out:
             continue
-        if tx.app_name.lower() in KNOWN_LENDING_APPS:
+        if tx.app_name.lower() in KNOWN_LENDING_APPS or tx_matched_contract_label(tx, KNOWN_LENDING_CONTRACTS):
             continue
 
         tracked_in = [t for t in tx.transfers if t.base_asset and t.direction == "in"]
@@ -719,7 +812,8 @@ def detect_cross_chain_swaps(
     def is_lending_tx(tx: ParsedTx) -> bool:
         return (
             tx.app_name.lower() in KNOWN_LENDING_APPS
-            or (tx.sent_to and tx.sent_to in discovered_lending_contracts)
+            or tx_matched_contract_label(tx, KNOWN_LENDING_CONTRACTS) is not None
+            or tx_touches_any_address(tx, discovered_lending_contracts)
         )
 
     # Кандидаты для BUY: (out non-tracked) -> (in tracked)
@@ -988,18 +1082,19 @@ def calculate_portfolio(
     ledger: list[LedgerRow] = []
     gas_spent_native: dict[str, Decimal] = {}
     lp_deposited_qty: dict[str, Decimal] = {}
+    lending_deposited_qty: dict[tuple[str, str], Decimal] = {}
 
     def get_state(base: str) -> AssetState:
         return states.setdefault(base, AssetState(asset=base))
 
     tx_overrides: dict[str, dict[str, Any]] = {
-        k.lower(): v for k, v in (overrides.get("tx_overrides") or {}).items()
+        normalize_id(k): v for k, v in (overrides.get("tx_overrides") or {}).items()
     }
 
     # Автоматически определяем лендинг-контракты (например, Morpho bundler на Arc/Base)
     # из транзакций вида «залог BTC/ETH + займ USDC»
     discovered_lending_contracts: set[str] = {
-        addr.lower() for addr in (overrides.get("lending_contracts") or [])
+        normalize_id(addr) for addr in (overrides.get("lending_contracts") or [])
     }
     supply_borrow_keys: set[tuple[str, str, str]] = set()
     repay_withdraw_keys: set[tuple[str, str, str]] = set()
@@ -1468,19 +1563,103 @@ def calculate_portfolio(
                 )
                 continue
 
-            if tx.app_name.lower() not in KNOWN_LP_APPS and tx.operation_type in {"send", "receive", "mint", "burn"} and (
+            lending_label = tx_matched_contract_label(tx, KNOWN_LENDING_CONTRACTS)
+            lp_label = tx_matched_contract_label(tx, KNOWN_LP_CONTRACTS)
+            is_lp_tx = tx.app_name.lower() in KNOWN_LP_APPS or lp_label is not None
+
+            if not is_lp_tx and tx.operation_type in {"send", "receive", "deposit", "withdraw", "mint", "burn"} and (
                 tx.app_name.lower() in KNOWN_LENDING_APPS
-                or (tx.sent_to and tx.sent_to in discovered_lending_contracts)
+                or lending_label is not None
+                or tx_touches_any_address(tx, discovered_lending_contracts)
                 or (tx.operation_type == "mint" and tx.has_nft_in and not in_by_base and out_by_base)
             ):
-                record_defi_collateral(
-                    tx,
-                    in_by_base,
-                    out_by_base,
-                    tracked_transfers,
-                    action="DEFI_COLLATERAL",
-                    note=f"DeFi позиция ({tx.app_name or tx.operation_type}) — не меняет цену входа",
-                )
+                proto_label = lending_label or tx.app_name or tx.operation_type
+                if lending_label is not None:
+                    # Для адресных лендинг-хранилищ (напр. Kamino Multiply / Jupiter Lend) отслеживаем
+                    # внесенный залог: возврат своего залога не меняет среднюю цену, а избыток
+                    # (например, купленный внутри Multiply) учитывается как DEFI_ACQUIRE.
+                    for base in sorted(set(in_by_base) | set(out_by_base)):
+                        in_items = in_by_base.get(base, [])
+                        out_items = out_by_base.get(base, [])
+                        in_q = sum((t.quantity for t in in_items), ZERO)
+                        out_q = sum((t.quantity for t in out_items), ZERO)
+                        in_usd = sum((t.value_usd for t in in_items), ZERO)
+                        for t in in_items:
+                            apply_wrapper_delta(get_state(base), tx.chain, t.symbol, t.quantity)
+                        for t in out_items:
+                            apply_wrapper_delta(get_state(base), tx.chain, t.symbol, -t.quantity)
+                        syms = ",".join(sorted({t.symbol for t in tracked_transfers if t.base_asset == base}))
+                        net_q = in_q - out_q
+                        lk = (lending_label, base)
+                        if net_q < ZERO:
+                            lending_deposited_qty[lk] = lending_deposited_qty.get(lk, ZERO) + (-net_q)
+                            st = get_state(base)
+                            ledger.append(
+                                LedgerRow(
+                                    timestamp=tx.mined_at.isoformat(),
+                                    chain=tx.chain,
+                                    tx_hash=tx.tx_hash,
+                                    operation_type=tx.operation_type,
+                                    action="DEFI_COLLATERAL",
+                                    base_asset=base,
+                                    symbols=syms,
+                                    qty_delta=net_q,
+                                    usd_amount=ZERO,
+                                    gas_usd=ZERO,
+                                    effective_unit_price=ZERO,
+                                    running_qty=st.quantity,
+                                    running_cost_usd=st.total_cost_usd,
+                                    running_avg_price=st.avg_price,
+                                    note=f"Депозит в {proto_label} — не меняет цену входа",
+                                )
+                            )
+                        elif net_q > ZERO:
+                            deposited = lending_deposited_qty.get(lk, ZERO)
+                            returned = min(net_q, deposited)
+                            lending_deposited_qty[lk] = deposited - returned
+                            excess = net_q - returned
+                            if returned > ZERO:
+                                st = get_state(base)
+                                ledger.append(
+                                    LedgerRow(
+                                        timestamp=tx.mined_at.isoformat(),
+                                        chain=tx.chain,
+                                        tx_hash=tx.tx_hash,
+                                        operation_type=tx.operation_type,
+                                        action="DEFI_COLLATERAL",
+                                        base_asset=base,
+                                        symbols=syms,
+                                        qty_delta=returned,
+                                        usd_amount=ZERO,
+                                        gas_usd=ZERO,
+                                        effective_unit_price=ZERO,
+                                        running_qty=st.quantity,
+                                        running_cost_usd=st.total_cost_usd,
+                                        running_avg_price=st.avg_price,
+                                        note=f"Возврат залога из {proto_label} — себестоимость сохранена",
+                                    )
+                                )
+                            if excess > ZERO:
+                                excess_usd = (in_usd * (excess / in_q)) if in_q > ZERO else ZERO
+                                record_buy(
+                                    tx=tx,
+                                    base=base,
+                                    qty=excess,
+                                    usd_cost=excess_usd,
+                                    gas_usd=tx.fee_usd,
+                                    symbols=syms,
+                                    action="DEFI_ACQUIRE",
+                                    note=f"Получено из {proto_label} сверх прямых депозитов (напр. Multiply)",
+                                )
+                else:
+                    record_defi_collateral(
+                        tx,
+                        in_by_base,
+                        out_by_base,
+                        tracked_transfers,
+                        action="DEFI_COLLATERAL",
+                        note=f"DeFi позиция ({proto_label}) — не меняет цену входа",
+                    )
                 continue
 
         # 5a. Сбор комиссий LP (claim LP fees):
@@ -1524,12 +1703,13 @@ def calculate_portfolio(
                 )
             continue
 
-        # 5b. Концентрированная ликвидность (Aerodrome V3 / Uniswap V3/V4):
+        # 5b. Концентрированная ликвидность (Aerodrome V3 / Uniswap V3/V4 / Raydium CLMM):
         # Внесенные в LP монеты не продаются; при выводе из LP сначала возвращаются свои монеты
-        # (без изменения средней цены), а избыток (конвертация USDC -> ETH в пуле или комиссии)
+        # (без изменения средней цены), а избыток (конвертация USDC -> ETH/SOL в пуле или комиссии)
         # учитывается как приобретение (LP_ACQUIRE) по рыночной цене вывода.
+        lp_proto_label = tx.app_name or tx_matched_contract_label(tx, KNOWN_LP_CONTRACTS) or ""
         if (
-            tx.app_name.lower() in KNOWN_LP_APPS
+            (tx.app_name.lower() in KNOWN_LP_APPS or tx_matched_contract_label(tx, KNOWN_LP_CONTRACTS) is not None)
             and tx.operation_type in {"deposit", "withdraw", "mint", "burn", "send", "receive"}
             and not (override and override.get("action") in {"buy", "sell"})
         ):
@@ -1566,7 +1746,7 @@ def calculate_portfolio(
                             running_qty=st.quantity,
                             running_cost_usd=st.total_cost_usd,
                             running_avg_price=st.avg_price,
-                            note=f"Внесение в LP ({tx.app_name}) — не продажа",
+                            note=f"Внесение в LP ({lp_proto_label}) — не продажа",
                         )
                     )
                 elif net_q > ZERO:
@@ -1592,7 +1772,7 @@ def calculate_portfolio(
                                 running_qty=st.quantity,
                                 running_cost_usd=st.total_cost_usd,
                                 running_avg_price=st.avg_price,
-                                note=f"Возврат своих монет из LP ({tx.app_name}) — себестоимость сохранена",
+                                note=f"Возврат своих монет из LP ({lp_proto_label}) — себестоимость сохранена",
                             )
                         )
                     if excess > ZERO:
@@ -1605,7 +1785,7 @@ def calculate_portfolio(
                             gas_usd=tx.fee_usd,
                             symbols=syms,
                             action="LP_ACQUIRE",
-                            note=f"Приобретено в LP ({tx.app_name}: конвертация из пула / комиссии)",
+                            note=f"Приобретено в LP ({lp_proto_label}: конвертация из пула / комиссии)",
                         )
             continue
 
@@ -1787,10 +1967,33 @@ def calculate_portfolio(
     return states, ledger, gas_spent_native, discovered_lending_contracts
 
 
+def collect_fallback_prices_and_fungible_ids(
+    txs: list[ParsedTx],
+) -> tuple[dict[str, Decimal], dict[str, str]]:
+    """
+    Собирает последнюю известную цену и Zerion fungible_id для каждого базового актива
+    из истории транзакций (для активов, которых нет в /positions, например JLP в залоге на Solana).
+    """
+    last_prices: dict[str, Decimal] = {}
+    fungible_ids: dict[str, str] = {}
+    for tx in txs:
+        for t in tx.transfers:
+            if not t.base_asset:
+                continue
+            if t.fungible_id:
+                fungible_ids[t.base_asset] = t.fungible_id
+            if t.price_usd is not None and t.price_usd > ZERO:
+                last_prices[t.base_asset] = t.price_usd
+            elif t.quantity > ZERO and t.value_usd > ZERO:
+                last_prices[t.base_asset] = t.value_usd / t.quantity
+    return last_prices, fungible_ids
+
+
 def summarize_debt_and_leverage(
     txs: list[ParsedTx],
     raw_positions: list[dict[str, Any]],
     discovered_lending_contracts: set[str],
+    spot_prices: dict[str, Decimal] | None = None,
 ) -> dict[str, Any]:
     """
     Считает сводку по долгу в стейблкоинах, LTV по рынкам (сеть + протокол),
@@ -1891,14 +2094,36 @@ def summarize_debt_and_leverage(
                     add_flow(tx.chain, proto_key, sym, repaid=repaid_amt)
             continue
 
-        # 2. Morpho / другие обнаруженные лендинг-контракты (без variableDebt*)
+        # 2. Morpho / другие обнаруженные EVM лендинг-контракты (Solana исключаем из расчета %, т.к. Zerion не отдает live-долг Solana)
         is_morpho = tx.app_name.lower() == "morpho" or (tx.sent_to and tx.sent_to in discovered_lending_contracts)
-        if is_morpho and (stable_in or stable_out):
+        if tx.chain != "solana" and is_morpho and (stable_in or stable_out):
             proto_key = "morpho"
             for t in stable_in:
                 add_flow(tx.chain, proto_key, t.symbol.upper(), borrowed=t.quantity)
             for t in stable_out:
                 add_flow(tx.chain, proto_key, t.symbol.upper(), repaid=t.quantity)
+
+    # Оцениваем залоги и долг по истории для DeFi-протоколов, которых нет в Zerion /positions (например, Solana Jupiter/Kamino Lend)
+    tx_estimated_lending: dict[tuple[str, str], dict[str, Any]] = {}
+    for tx in txs:
+        label = tx_matched_contract_label(tx, KNOWN_LENDING_CONTRACTS)
+        if not label:
+            continue
+        mk = (tx.chain, label.lower())
+        if mk in markets and markets[mk]["debt_usd"] > ZERO:
+            continue
+        rec = tx_estimated_lending.setdefault(
+            mk,
+            {"chain": tx.chain, "protocol": label, "collateral": {}, "debt_principal": {}},
+        )
+        for t in tx.transfers:
+            sym = t.symbol.upper()
+            if t.base_asset:
+                delta = t.quantity if t.direction == "out" else (-t.quantity if t.direction == "in" else ZERO)
+                rec["collateral"][t.base_asset] = rec["collateral"].get(t.base_asset, ZERO) + delta
+            elif sym in STABLECOIN_SYMBOLS:
+                delta = t.quantity if t.direction == "in" else (-t.quantity if t.direction == "out" else ZERO)
+                rec["debt_principal"][sym] = rec["debt_principal"].get(sym, ZERO) + delta
 
     # Оцениваем набежавшие проценты по каждому рынку: live_debt - (borrowed - repaid)
     interest_by_market: dict[tuple[str, str], Decimal] = {}
@@ -1916,7 +2141,7 @@ def summarize_debt_and_leverage(
             interest_by_market[(chain, proto_key)] = interest_by_market.get((chain, proto_key), ZERO) + interest
             total_interest_est += interest
 
-    active_debt_markets = []
+    active_debt_markets: list[dict[str, Any]] = []
     for (chain, proto_key), m in markets.items():
         if m["debt_usd"] <= ZERO:
             continue
@@ -1932,8 +2157,53 @@ def summarize_debt_and_leverage(
                 "ltv_pct": ltv_pct,
                 "debt_tokens": m["debt_tokens"],
                 "interest_est_usd": interest_by_market.get((chain, proto_key)),
+                "is_estimated": False,
             }
         )
+
+    prices_lookup = spot_prices or {}
+    estimated_unindexed_markets = []
+    unindexed_collateral_usd = ZERO
+    unindexed_debt_usd = ZERO
+    for rec in tx_estimated_lending.values():
+        col = {k: v for k, v in rec["collateral"].items() if v > Decimal("0.001")}
+        debt = {k: v for k, v in rec["debt_principal"].items() if v > Decimal("1")}
+        if col or debt:
+            col_usd = sum((v * prices_lookup.get(k, ZERO) for k, v in col.items()), ZERO)
+            debt_usd = sum(debt.values(), ZERO)
+            unindexed_collateral_usd += col_usd
+            unindexed_debt_usd += debt_usd
+            ltv_pct = (debt_usd / col_usd * Decimal("100")) if col_usd > ZERO else ZERO
+            estimated_unindexed_markets.append(
+                {
+                    "chain": rec["chain"],
+                    "protocol": rec["protocol"],
+                    "collateral": col,
+                    "collateral_usd": col_usd,
+                    "debt_principal": debt,
+                    "debt_usd": debt_usd,
+                    "ltv_pct": ltv_pct,
+                }
+            )
+    estimated_unindexed_markets.sort(key=lambda x: (x["chain"], x["protocol"]))
+
+    # Включаем неиндексируемые DeFi-лендинги (например, Solana Jupiter Lend) в общие итоги портфеля и таблицу рынков
+    gross_assets_usd += unindexed_collateral_usd
+    total_debt_usd += unindexed_debt_usd
+    for m in estimated_unindexed_markets:
+        if m["debt_usd"] > ZERO:
+            active_debt_markets.append(
+                {
+                    "chain": m["chain"],
+                    "protocol": f"{m['protocol']}*",
+                    "collateral_usd": m["collateral_usd"],
+                    "debt_usd": m["debt_usd"],
+                    "ltv_pct": m["ltv_pct"],
+                    "debt_tokens": m["debt_principal"],
+                    "interest_est_usd": None,
+                    "is_estimated": True,
+                }
+            )
     active_debt_markets.sort(key=lambda x: -x["ltv_pct"])
 
     net_equity_usd = gross_assets_usd - total_debt_usd
@@ -1948,6 +2218,9 @@ def summarize_debt_and_leverage(
         "leverage": leverage,
         "total_interest_est_usd": total_interest_est,
         "active_debt_markets": active_debt_markets,
+        "estimated_unindexed_markets": estimated_unindexed_markets,
+        "unindexed_collateral_usd": unindexed_collateral_usd,
+        "unindexed_debt_usd": unindexed_debt_usd,
     }
 
 
@@ -1971,7 +2244,7 @@ def summarize_live_positions(
         contract_address = ""
         for impl in finfo.get("implementations") or []:
             if (impl.get("chain_id") or "").lower() == chain and impl.get("address"):
-                contract_address = str(impl["address"]).lower()
+                contract_address = normalize_id(str(impl["address"]))
                 break
 
         base = resolve_base_asset(symbol, contract_address, symbol_map, contract_map)
@@ -2056,13 +2329,14 @@ def print_report(
     spot_prices: dict[str, Decimal] | None = None,
     live_breakdown: list[dict[str, Any]] | None = None,
     debt_summary: dict[str, Any] | None = None,
+    stale_price_bases: set[str] | None = None,
 ) -> None:
     print("\n" + "=" * 72)
     print("ИТОГИ ПОРТФЕЛЯ (средневзвешенная цена входа с учетом всех оберток)")
     print("=" * 72)
 
     all_bases = set(states.keys()) | (set(live_qty.keys()) if live_qty else set())
-    preferred_order = ("BTC", "ETH", "GOLD")
+    preferred_order = ("BTC", "ETH", "GOLD", "SOL", "JLP")
     ordered_bases = [b for b in preferred_order if b in all_bases] + sorted(all_bases - set(preferred_order))
 
     for base in ordered_bases:
@@ -2082,9 +2356,9 @@ def print_report(
         if st.total_gas_usd > ZERO:
             print(f"  Учтенный газ (USD):     ${st.total_gas_usd:,.2f}")
 
-        if base == "ETH" and gas_spent_native.get("ETH", ZERO) > ZERO:
-            eth_gas = gas_spent_native["ETH"]
-            print(f"  Потрачено ETH на газ:   -{eth_gas:.8f} ETH (ожидаемый баланс ≈ {max(ZERO, st.quantity - eth_gas):.8f} ETH)")
+        if base in {"ETH", "SOL"} and gas_spent_native.get(base, ZERO) > ZERO:
+            native_gas = gas_spent_native[base]
+            print(f"  Потрачено {base} на газ:   -{native_gas:.8f} {base} (ожидаемый баланс ≈ {max(ZERO, st.quantity - native_gas):.8f} {base})")
 
         if live_qty is not None and spot_prices is not None:
             actual = live_qty.get(base, ZERO)
@@ -2095,7 +2369,12 @@ def print_report(
                 cost_for_actual = actual * st.avg_price
                 unrealized = current_val - cost_for_actual
                 pnl_pct = (spot / st.avg_price - Decimal("1")) * Decimal("100")
-                print(f"  Текущая цена (spot):    ${spot:,.2f}")
+                price_label = (
+                    "Текущая цена (из посл. tx):"
+                    if stale_price_bases and base in stale_price_bases
+                    else "Текущая цена (spot):   "
+                )
+                print(f"  {price_label} ${spot:,.2f}")
                 print(f"  Текущая стоимость:      ${current_val:,.2f}")
                 print(f"  Нереализованный PnL:    ${unrealized:+,.2f} ({pnl_pct:+.2f}%)")
 
@@ -2145,16 +2424,20 @@ def print_report(
         print("\n  Разбивка долга и LTV по рынкам:")
         for m in debt_summary["active_debt_markets"]:
             tokens_str = ", ".join(f"{k}" for k in sorted(m["debt_tokens"].keys()))
-            int_str = (
-                f" | % ~${m['interest_est_usd']:,.0f}"
-                if m["interest_est_usd"] is not None and m["interest_est_usd"] > ZERO
-                else ""
-            )
+            if m.get("is_estimated"):
+                int_str = " | по истории tx"
+            elif m["interest_est_usd"] is not None and m["interest_est_usd"] > ZERO:
+                int_str = f" | % ~${m['interest_est_usd']:,.0f}"
+            else:
+                int_str = ""
             print(
-                f"    {m['chain']:<10} | {m['protocol']:<10} | {tokens_str:<10} | "
+                f"    {m['chain']:<10} | {m['protocol']:<13} | {tokens_str:<10} | "
                 f"долг ${m['debt_usd']:>9,.2f} | залог ${m['collateral_usd']:>9,.2f} | "
                 f"LTV {m['ltv_pct']:>5.1f}%{int_str}"
             )
+
+        if debt_summary.get("estimated_unindexed_markets"):
+            print("  * Оценка залога и тела долга по истории tx (Zerion /positions не индексирует Solana DeFi).")
 
     cex_receives = [r for r in ledger if r.action == "RECEIVE_IN" and r.usd_amount >= Decimal("10")]
     if cex_receives:
@@ -2174,10 +2457,28 @@ def print_report(
 
 def tx_cache_key(item: dict[str, Any]) -> tuple[str, str, str]:
     attrs = item.get("attributes") or {}
-    tx_hash = (attrs.get("hash") or item.get("id") or "").lower()
+    tx_hash = normalize_id(attrs.get("hash") or item.get("id") or "")
     chain = (((item.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "unknown").lower()
-    wallet = (item.get("_wallet") or attrs.get("address") or "").lower()
+    wallet = normalize_id(item.get("_wallet") or attrs.get("address") or "")
     return (wallet, chain, tx_hash)
+
+
+def chains_for_wallet(
+    wallet: str,
+    requested_chains: list[str] | None,
+    all_chains_mode: bool,
+) -> list[str] | None:
+    """
+    Подбирает список сетей для конкретного кошелька:
+    - Solana (Base58) всегда опрашивает сеть ['solana'].
+    - EVM (0x...) опрашивает все запрошенные EVM-сети (без 'solana') либо None при режиме all.
+    """
+    if is_solana_wallet(wallet):
+        return ["solana"]
+    if all_chains_mode:
+        return None
+    evm_chains = [c for c in (requested_chains or []) if c != "solana"]
+    return evm_chains or None
 
 
 def merge_raw_transactions(
@@ -2270,7 +2571,7 @@ def main() -> int:
     args = build_arg_parser().parse_args()
 
     wallets_raw = args.wallets or os.environ.get("WALLET_ADDRESSES", "")
-    wallets = [w.strip().lower() for w in wallets_raw.split(",") if w.strip()]
+    wallets = [normalize_id(w) for w in wallets_raw.split(",") if w.strip()]
     if not wallets:
         print("Ошибка: укажите адрес кошелька в .env (WALLET_ADDRESSES) или через --wallets.", file=sys.stderr)
         return 1
@@ -2278,6 +2579,9 @@ def main() -> int:
     chains_raw = args.chains or os.environ.get("CHAINS", ",".join(DEFAULT_CHAINS))
     all_chains_mode = chains_raw.strip().lower() in {"all", "*"}
     chains: list[str] | None = None if all_chains_mode else [c.strip().lower() for c in chains_raw.split(",") if c.strip()]
+    has_sol_wallet = any(is_solana_wallet(w) for w in wallets)
+    if has_sol_wallet and chains is not None and "solana" not in chains:
+        chains.append("solana")
 
     overrides: dict[str, Any] = {}
     overrides_path = Path(args.overrides)
@@ -2288,13 +2592,17 @@ def main() -> int:
     for sym, base in (overrides.get("extra_symbols") or {}).items():
         symbol_map[sym.upper()] = base.upper()
     contract_map = {
-        addr.lower(): base.upper()
+        normalize_id(addr): base.upper()
         for addr, base in (overrides.get("contract_addresses") or {}).items()
     }
 
     cache_path = Path(args.cache)
     raw_txs: list[dict[str, Any]] = []
     raw_positions: list[dict[str, Any]] = []
+    cached_extra_spot: dict[str, Decimal] = {}
+    client: ZerionClient | None = None
+    all_saved_wallets: list[str] = []
+    all_saved_chains: list[str] = []
 
     if args.from_cache:
         if not cache_path.exists():
@@ -2303,6 +2611,11 @@ def main() -> int:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
         raw_txs = cached.get("transactions") or []
         raw_positions = cached.get("positions") or []
+        cached_extra_spot = {
+            k.upper(): to_decimal(v)
+            for k, v in (cached.get("extra_spot_prices") or {}).items()
+            if to_decimal(v) > ZERO
+        }
         print(f"Загружено из кеша {cache_path}: {len(raw_txs)} транзакций, {len(raw_positions)} позиций.", file=sys.stderr)
     else:
         api_key = args.api_key or os.environ.get("ZERION_API_KEY", "").strip()
@@ -2316,7 +2629,7 @@ def main() -> int:
         if cache_path.exists() and not args.full_refresh:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             cached_txs = cached.get("transactions") or []
-            cached_wallets = {w.lower() for w in (cached.get("wallets") or [])}
+            cached_wallets = {normalize_id(w) for w in (cached.get("wallets") or [])}
             cached_chains = {c.lower() for c in (cached.get("chains") or [])}
 
         client = ZerionClient(api_key=api_key)
@@ -2337,14 +2650,19 @@ def main() -> int:
                 if w and h:
                     known_by_wallet.setdefault(w, set()).add((c, h))
 
-            new_chains = [] if all_chains_mode else [c for c in (chains or []) if c not in cached_chains]
-            existing_chains = None if all_chains_mode else [c for c in (chains or []) if c in cached_chains]
-
             for wallet in wallets:
+                w_chains = chains_for_wallet(wallet, chains, all_chains_mode)
                 if wallet not in cached_wallets or not known_by_wallet.get(wallet):
-                    print(f"  Новый кошелек {wallet[:10]}... — загружаю полную историю.", file=sys.stderr)
-                    fetched_txs.extend(client.fetch_transactions(wallet, chains))
+                    kind = "Solana" if is_solana_wallet(wallet) else "EVM"
+                    print(f"  Новый {kind}-кошелек {wallet[:10]}... — загружаю полную историю.", file=sys.stderr)
+                    fetched_txs.extend(client.fetch_transactions(wallet, w_chains))
+                elif is_solana_wallet(wallet):
+                    fetched_txs.extend(
+                        client.fetch_transactions(wallet, ["solana"], known_keys=known_by_wallet[wallet])
+                    )
                 else:
+                    new_chains = [] if all_chains_mode else [c for c in (w_chains or []) if c not in cached_chains]
+                    existing_chains = None if all_chains_mode else [c for c in (w_chains or []) if c in cached_chains]
                     if all_chains_mode or existing_chains:
                         fetched_txs.extend(
                             client.fetch_transactions(
@@ -2359,7 +2677,7 @@ def main() -> int:
                             file=sys.stderr,
                         )
                         fetched_txs.extend(client.fetch_transactions(wallet, new_chains))
-                raw_positions.extend(client.fetch_positions(wallet, chains))
+                raw_positions.extend(client.fetch_positions(wallet, w_chains))
 
             raw_txs, added_count = merge_raw_transactions(cached_txs, fetched_txs)
             print(
@@ -2372,8 +2690,9 @@ def main() -> int:
             chains_label = "все сети (all)" if all_chains_mode else ", ".join(chains or [])
             print(f"Полная загрузка истории из Zerion API по сетям: {chains_label}...", file=sys.stderr)
             for wallet in wallets:
-                fetched_txs.extend(client.fetch_transactions(wallet, chains))
-                raw_positions.extend(client.fetch_positions(wallet, chains))
+                w_chains = chains_for_wallet(wallet, chains, all_chains_mode)
+                fetched_txs.extend(client.fetch_transactions(wallet, w_chains))
+                raw_positions.extend(client.fetch_positions(wallet, w_chains))
             raw_txs, _ = merge_raw_transactions([], fetched_txs)
             all_saved_wallets = sorted(set(wallets))
             all_saved_chains = ["all"] if all_chains_mode else sorted(set(chains or []))
@@ -2404,7 +2723,7 @@ def main() -> int:
     ]
     filtered_positions = [
         p for p in raw_positions
-        if (not (p.get("_wallet") or "") or (p.get("_wallet") or "").lower() in wallet_set)
+        if (not (p.get("_wallet") or "") or normalize_id(p.get("_wallet") or "") in wallet_set)
         and (all_chains_mode or ((((p.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "").lower() in chain_set))
     ]
 
@@ -2421,11 +2740,62 @@ def main() -> int:
     live_qty, spot_prices, live_breakdown = summarize_live_positions(
         filtered_positions, symbol_map, contract_map
     )
+
+    # Подтягиваем недостающие spot-цены (например, для JLP в залоге на Solana, которого нет в /positions)
+    fallback_prices, fungible_ids = collect_fallback_prices_and_fungible_ids(parsed_txs)
+    stale_price_bases: set[str] = set()
+    extra_spot_fetched: dict[str, str] = {}
+    for base, st in states.items():
+        if st.quantity <= ZERO or base in spot_prices:
+            continue
+        if client is not None and base in fungible_ids:
+            live_p = client.fetch_fungible_price(fungible_ids[base])
+            if live_p is not None and live_p > ZERO:
+                spot_prices[base] = live_p
+                extra_spot_fetched[base] = str(live_p)
+                continue
+        if base in cached_extra_spot:
+            spot_prices[base] = cached_extra_spot[base]
+        elif base in fallback_prices:
+            spot_prices[base] = fallback_prices[base]
+            stale_price_bases.add(base)
+
+    # Сохраняем догруженные spot-цены в кеш (чтобы работали и в --from-cache)
+    if client is not None and extra_spot_fetched and cache_path.exists():
+        cached_obj = json.loads(cache_path.read_text(encoding="utf-8"))
+        saved_extra = cached_obj.get("extra_spot_prices") or {}
+        saved_extra.update(extra_spot_fetched)
+        cached_obj["extra_spot_prices"] = saved_extra
+        cache_path.write_text(json.dumps(cached_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
     debt_summary = (
-        summarize_debt_and_leverage(parsed_txs, filtered_positions, discovered_lending_contracts)
+        summarize_debt_and_leverage(
+            parsed_txs,
+            filtered_positions,
+            discovered_lending_contracts,
+            spot_prices=spot_prices,
+        )
         if filtered_positions
         else None
     )
+
+    # Добавляем залоги неиндексируемых DeFi-лендингов (например, Solana Jupiter Lend) в общий баланс и таблицу позиций
+    if debt_summary:
+        for m in debt_summary.get("estimated_unindexed_markets") or []:
+            for base, qty in m["collateral"].items():
+                live_qty[base] = live_qty.get(base, ZERO) + qty
+                val = qty * spot_prices.get(base, ZERO)
+                live_breakdown.append(
+                    {
+                        "base": base,
+                        "chain": m["chain"],
+                        "symbol": base,
+                        "protocol": f"{m['protocol']}*",
+                        "position_type": "deposit",
+                        "qty": qty,
+                        "value_usd": val,
+                    }
+                )
 
     csv_path = Path(args.csv_out)
     write_ledger_csv(csv_path, ledger)
@@ -2439,6 +2809,7 @@ def main() -> int:
         spot_prices=spot_prices if filtered_positions else None,
         live_breakdown=live_breakdown if filtered_positions else None,
         debt_summary=debt_summary,
+        stale_price_bases=stale_price_bases,
     )
     return 0
 

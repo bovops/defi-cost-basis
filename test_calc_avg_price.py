@@ -8,7 +8,10 @@ from calc_avg_price import (
     DEFAULT_ASSET_GROUPS,
     ZerionClient,
     calculate_portfolio,
+    chains_for_wallet,
+    is_solana_wallet,
     merge_raw_transactions,
+    normalize_id,
     parse_raw_transactions,
     summarize_debt_and_leverage,
     summarize_live_positions,
@@ -675,6 +678,219 @@ class TestPortfolioCalculation(unittest.TestCase):
         self.assertEqual(debt["total_interest_est_usd"], Decimal("250"))
         self.assertEqual(len(debt["active_debt_markets"]), 1)
         self.assertAlmostEqual(float(debt["active_debt_markets"][0]["ltv_pct"]), 7250 / 12000 * 100, places=2)
+
+    def test_solana_wallet_case_sensitivity_and_evm_bridge(self) -> None:
+        sol_wallet = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+        sol_other = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
+        sol_sig_buy = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
+        sol_sig_bridge = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRn"
+
+        # Проверяем нормализацию адресов и маршрутизацию сетей
+        self.assertTrue(is_solana_wallet(sol_wallet))
+        self.assertFalse(is_solana_wallet(WALLET))
+        self.assertEqual(normalize_id(sol_wallet), sol_wallet)  # регистр Base58 сохранен!
+        self.assertEqual(normalize_id("0xAbCdEf"), "0xabcdef")  # EVM в lower
+        self.assertEqual(chains_for_wallet(sol_wallet, ["ethereum", "base"], False), ["solana"])
+        self.assertEqual(chains_for_wallet(WALLET, ["ethereum", "base", "solana"], False), ["ethereum", "base"])
+
+        # Проверяем, что fetch_positions для Solana передает only_simple, а для EVM — no_filter
+        pos_urls: list[str] = []
+        client = ZerionClient(api_key="test_key")
+
+        def fake_pos_get(url: str) -> dict:
+            pos_urls.append(url)
+            return {"data": [], "links": {}}
+
+        client._get_json = fake_pos_get  # type: ignore[method-assign]
+        client.fetch_positions(sol_wallet, ["solana"])
+        client.fetch_positions(WALLET, ["base"])
+        self.assertIn("filter%5Bpositions%5D=only_simple", pos_urls[0])
+        self.assertIn("filter%5Bpositions%5D=no_filter", pos_urls[1])
+
+        raw_txs = [
+            # 1. Покупка 10 SOL на Solana за 1,500 USDC (газ 0.001 SOL)
+            make_tx(
+                tx_hash=sol_sig_buy,
+                chain="solana",
+                mined_at="2026-06-01T10:00:00Z",
+                operation_type="trade",
+                app_name="Jupiter",
+                wallet=sol_wallet,
+                transfers=[
+                    make_transfer("out", "USDC", "1500", "1500", sender=sol_wallet, recipient=sol_other, chain="solana"),
+                    make_transfer("in", "SOL", "10.0", "1500", sender=sol_other, recipient=sol_wallet, chain="solana"),
+                ],
+                fee_usd="0.15",
+                fee_symbol="SOL",
+                fee_qty="0.001",
+            ),
+            # 2. Wrap 5 SOL -> 5 WSOL на Solana (не меняет среднюю цену)
+            make_tx(
+                tx_hash="3wrapSolSignatureCaseSensitive11111111111111111111111111111111111111111111111111111",
+                chain="solana",
+                mined_at="2026-06-02T10:00:00Z",
+                operation_type="deposit",
+                wallet=sol_wallet,
+                transfers=[
+                    make_transfer("out", "SOL", "5.0", "800", sender=sol_wallet, recipient=sol_other, chain="solana"),
+                    make_transfer("in", "WSOL", "5.0", "800", sender=sol_other, recipient=sol_wallet, chain="solana"),
+                ],
+                fee_usd="0.01",
+                fee_symbol="SOL",
+                fee_qty="0.0001",
+            ),
+            # 3. Покупка 0.5 cbBTC на Base (EVM) и бридж на Solana-кошелек
+            make_tx(
+                tx_hash="0xbase_buy_cbbtc",
+                chain="base",
+                mined_at="2026-06-03T10:00:00Z",
+                operation_type="trade",
+                app_name="0x",
+                wallet=WALLET,
+                transfers=[
+                    make_transfer("out", "USDC", "30000", "30000", sender=WALLET, recipient=OTHER, chain="base"),
+                    make_transfer("in", "cbBTC", "0.5", "30000", sender=OTHER, recipient=WALLET, chain="base"),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xbase_bridge_out",
+                chain="base",
+                mined_at="2026-06-04T10:00:00Z",
+                operation_type="send",
+                app_name="Relay",
+                wallet=WALLET,
+                transfers=[
+                    make_transfer("out", "cbBTC", "0.5", "35000", sender=WALLET, recipient=OTHER, chain="base"),
+                ],
+            ),
+            make_tx(
+                tx_hash=sol_sig_bridge,
+                chain="solana",
+                mined_at="2026-06-04T10:01:00Z",
+                operation_type="receive",
+                app_name="Relay",
+                wallet=sol_wallet,
+                transfers=[
+                    make_transfer("in", "cbBTC", "0.499", "34930", sender=sol_other, recipient=sol_wallet, chain="solana"),
+                ],
+            ),
+        ]
+        # Убеждаемся, что sent_from для Solana tx совпадает по регистру
+        raw_txs[0]["attributes"]["sent_from"] = sol_wallet
+        raw_txs[1]["attributes"]["sent_from"] = sol_wallet
+        raw_txs[4]["attributes"]["sent_from"] = sol_other
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        # Проверяем, что регистр подписи Solana не был потерян при парсинге
+        self.assertEqual(parsed[0].tx_hash, sol_sig_buy)
+        self.assertEqual(parsed[0].wallet, sol_wallet)
+
+        states, ledger, gas_native, _ = calculate_portfolio(
+            parsed, {WALLET, sol_wallet}, {}, include_gas=True
+        )
+
+        # SOL: 10 SOL за $1500 + $0.15 + $0.01 = $1500.16, газ = 0.0011 SOL
+        self.assertEqual(states["SOL"].quantity, Decimal("10.0"))
+        self.assertEqual(states["SOL"].total_cost_usd, Decimal("1500.16"))
+        self.assertEqual(gas_native["SOL"], Decimal("0.0011"))
+
+        # BTC: 0.5 cbBTC куплено за $30,000, сбриджено Base -> Solana -> 0.499 BTC с той же себестоимостью $30,000!
+        self.assertEqual(states["BTC"].quantity, Decimal("0.499"))
+        self.assertEqual(states["BTC"].total_cost_usd, Decimal("30000"))
+        actions = {r.tx_hash: r.action for r in ledger}
+        self.assertEqual(actions[sol_sig_bridge], "BRIDGE")
+
+    def test_solana_jupiter_and_kamino_lending_collateral(self) -> None:
+        sol_wallet = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+        sol_other = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
+        jup_vault = "7s1da8DduuBFqGra5bJBjpnvL5E9mGzCuMk1Qkh4or2Z"
+        kamino_jlp = "B9spsrMK6pJicYtukaZzDyzsUQLgc3jbx5gHVwdDxb6y"
+
+        raw_txs = [
+            # 1. Купили 100 JLP по $4.00 ($400) и внесли в Kamino Lend
+            make_tx(
+                tx_hash="SolSigBuyJlp111111111111111111111111111111111111111111111111111111111111111111111111111",
+                chain="solana",
+                mined_at="2026-01-01T10:00:00Z",
+                operation_type="trade",
+                app_name="Jupiter",
+                wallet=sol_wallet,
+                transfers=[
+                    make_transfer("out", "USDC", "400", "400", sender=sol_wallet, recipient=sol_other, chain="solana"),
+                    make_transfer("in", "JLP", "100", "400", sender=sol_other, recipient=sol_wallet, chain="solana"),
+                ],
+            ),
+            make_tx(
+                tx_hash="SolSigKaminoDep11111111111111111111111111111111111111111111111111111111111111111111111",
+                chain="solana",
+                mined_at="2026-01-01T10:05:00Z",
+                operation_type="send",
+                wallet=sol_wallet,
+                sent_to="",
+                transfers=[
+                    make_transfer("out", "JLP", "100", "400", sender=sol_wallet, recipient=kamino_jlp, chain="solana"),
+                ],
+            ),
+            # 2. Вывели из Kamino 200 JLP (100 своих + 100 из Multiply по $5.00 = $500)
+            make_tx(
+                tx_hash="SolSigKaminoWdr11111111111111111111111111111111111111111111111111111111111111111111111",
+                chain="solana",
+                mined_at="2026-02-01T10:00:00Z",
+                operation_type="receive",
+                wallet=sol_wallet,
+                sent_to="",
+                transfers=[
+                    make_transfer("in", "JLP", "200", "1000", sender=kamino_jlp, recipient=sol_wallet, chain="solana"),
+                ],
+            ),
+            # 3. Внесли все 200 JLP в Jupiter Lend и заняли 500 USDC
+            make_tx(
+                tx_hash="SolSigJupDep11111111111111111111111111111111111111111111111111111111111111111111111111",
+                chain="solana",
+                mined_at="2026-02-01T10:05:00Z",
+                operation_type="send",
+                wallet=sol_wallet,
+                sent_to="",
+                transfers=[
+                    make_transfer("out", "JLP", "200", "1000", sender=sol_wallet, recipient=jup_vault, chain="solana"),
+                ],
+            ),
+            make_tx(
+                tx_hash="SolSigJupBorrow11111111111111111111111111111111111111111111111111111111111111111111111",
+                chain="solana",
+                mined_at="2026-02-01T10:06:00Z",
+                operation_type="receive",
+                wallet=sol_wallet,
+                sent_to="",
+                transfers=[
+                    make_transfer("in", "USDC", "500", "500", sender=jup_vault, recipient=sol_wallet, chain="solana"),
+                ],
+            ),
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, _, _, lending_contracts = calculate_portfolio(parsed, {sol_wallet}, {}, include_gas=False)
+
+        # JLP: 100 по $4 ($400) + 100 из Kamino Multiply по $5 ($500) = 200 JLP по $4.50, депозит в Jupiter Lend не списал остаток!
+        self.assertEqual(states["JLP"].quantity, Decimal("200"))
+        self.assertEqual(states["JLP"].total_cost_usd, Decimal("900"))
+        self.assertEqual(states["JLP"].avg_price, Decimal("4.5"))
+
+        debt = summarize_debt_and_leverage(
+            parsed, [], lending_contracts, spot_prices={"JLP": Decimal("4.0")}
+        )
+        unindexed = debt["estimated_unindexed_markets"]
+        self.assertEqual(len(unindexed), 1)
+        self.assertEqual(unindexed[0]["protocol"], "Jupiter Lend")
+        self.assertEqual(unindexed[0]["collateral"]["JLP"], Decimal("200"))
+        self.assertEqual(unindexed[0]["debt_principal"]["USDC"], Decimal("500"))
+        # Залог (200 * $4 = $800) и долг ($500) включены в общие итоги портфеля (LTV = 62.5%)
+        self.assertEqual(debt["gross_assets_usd"], Decimal("800"))
+        self.assertEqual(debt["total_debt_usd"], Decimal("500"))
+        self.assertEqual(debt["net_equity_usd"], Decimal("300"))
+        self.assertEqual(debt["active_debt_markets"][0]["protocol"], "Jupiter Lend*")
+        self.assertEqual(debt["active_debt_markets"][0]["ltv_pct"], Decimal("62.5"))
+        self.assertEqual(debt["total_interest_est_usd"], Decimal("0"))
 
     def test_live_positions_aggregation(self) -> None:
         raw_positions = [

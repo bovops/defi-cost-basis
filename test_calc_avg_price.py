@@ -2,12 +2,14 @@
 """Тесты для calc_avg_price.py на реалистичных сценариях Zerion API v1."""
 
 import unittest
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from calc_avg_price import (
     DEFAULT_ASSET_GROUPS,
     AssetState,
     ZerionClient,
+    calculate_period_performance,
     calculate_portfolio,
     chains_for_wallet,
     discover_auto_symbols,
@@ -18,6 +20,7 @@ from calc_avg_price import (
     select_top_assets,
     summarize_debt_and_leverage,
     summarize_live_positions,
+    update_price_charts_cache,
 )
 
 
@@ -954,6 +957,120 @@ class TestPortfolioCalculation(unittest.TestCase):
         selected, hidden = select_top_assets(states, live_qty, spot, top_n=2, min_usd=Decimal("100"))
         self.assertEqual(selected, ["ETH", "BTC"])
         self.assertEqual(hidden, ["LINK", "TINY"])
+
+    def test_period_performance_and_price_chart_cache(self) -> None:
+        ref_dt = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+        t_24h = ref_dt - timedelta(days=1)
+        t_7d = ref_dt - timedelta(days=7)
+        t_30d = ref_dt - timedelta(days=30)
+        t_365d = ref_dt - timedelta(days=365)
+
+        # История:
+        # - 1 год назад: купили 1.0 BTC по $50,000 (цена сейчас $60,000)
+        # - 3 дня назад: заняли $5,500 USDC в Aave и докупили 0.1 BTC за $5,500 (свои вводы за 7д = $0!)
+        raw_txs = [
+            make_tx(
+                tx_hash="0xbuy_old",
+                chain="base",
+                mined_at=(t_365d - timedelta(days=10)).isoformat().replace("+00:00", "Z"),
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDC", "50000", "50000", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "cbBTC", "1.0", "50000"),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xborrow_3d",
+                chain="base",
+                mined_at=(ref_dt - timedelta(days=3)).isoformat().replace("+00:00", "Z"),
+                operation_type="receive",
+                app_name="AAVE V3",
+                transfers=[
+                    make_transfer("in", "USDC", "5500", "5500"),
+                    make_transfer("in", "variableDebtBasUSDC", "5500", None, verified=False),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xbuy_3d",
+                chain="base",
+                mined_at=(ref_dt - timedelta(days=3) + timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDC", "5500", "5500", sender=WALLET, recipient=OTHER),
+                    make_transfer("in", "cbBTC", "0.1", "5500"),
+                ],
+            ),
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        _, ledger, _, lending_contracts = calculate_portfolio(parsed, {WALLET}, {}, include_gas=False)
+
+        # Текущее состояние: 1.1 BTC по $60,000 = $66,000, долг $5,500 -> NAV = $60,500
+        live_qty = {"BTC": Decimal("1.1")}
+        spot = {"BTC": Decimal("60000")}
+        debt_summary = {
+            "gross_assets_usd": Decimal("66000"),
+            "total_debt_usd": Decimal("5500"),
+            "net_equity_usd": Decimal("60500"),
+        }
+        price_charts = {
+            "BTC": {
+                "points": [
+                    [int(t_365d.timestamp()), 40000.0],
+                    [int(t_30d.timestamp()), 50000.0],
+                    [int(t_7d.timestamp()), 52000.0],
+                    [int(t_24h.timestamp()), 58000.0],
+                    [int(ref_dt.timestamp()), 60000.0],
+                ]
+            }
+        }
+
+        perf = calculate_period_performance(
+            selected_bases=["BTC"],
+            ledger=ledger,
+            txs=parsed,
+            live_qty=live_qty,
+            spot_prices=spot,
+            debt_summary=debt_summary,
+            discovered_lending_contracts=lending_contracts,
+            price_charts=price_charts,
+            ref_dt=ref_dt,
+        )
+        rows = {r["label"]: r for r in perf["portfolio_rows"]}
+
+        # За 24ч: сделок не было, 1.1 BTC вырос с $58k до $60k -> PnL = +$2,200, свои вводы = $0
+        self.assertEqual(rows["24ч"]["net_own_flow"], Decimal("0"))
+        self.assertEqual(rows["24ч"]["pnl_usd"], Decimal("2200"))
+
+        # За 7д: было 1.0 BTC по $52k (NAV_0 = $52,000), заняли $5,500 и купили 0.1 BTC за $5,500 -> свои вводы = $0!
+        # PnL = 1.0 * ($60k - $52k) + 0.1 * ($60k - $55k) = $8,000 + $500 = +$8,500!
+        self.assertEqual(rows["7д"]["net_own_flow"], Decimal("0"))
+        self.assertEqual(rows["7д"]["nav_0"], Decimal("52000"))
+        self.assertEqual(rows["7д"]["pnl_usd"], Decimal("8500"))
+        self.assertAlmostEqual(float(rows["7д"]["ret_pct"]), 8500 / 52000 * 100, places=2)
+
+        # Проверяем TTL-кеширование update_price_charts_cache: повторный вызов сразу не делает API-запросов
+        calls: list[str] = []
+        client = ZerionClient(api_key="test_key")
+
+        def fake_chart_get(url: str) -> dict:
+            calls.append(url)
+            return {"data": {"attributes": {"points": [[int(ref_dt.timestamp()), 60000.0]]}}}
+
+        client._get_json = fake_chart_get  # type: ignore[method-assign]
+        charts_1, changed_1 = update_price_charts_cache(
+            client, ["BTC"], {"BTC": "wbtc-id"}, {}, force_refresh=False
+        )
+        self.assertTrue(changed_1)
+        self.assertEqual(len(calls), 2)  # year + day
+
+        charts_2, changed_2 = update_price_charts_cache(
+            client, ["BTC"], {"BTC": "wbtc-id"}, charts_1, force_refresh=False
+        )
+        self.assertFalse(changed_2)
+        self.assertEqual(len(calls), 2)  # 0 новых запросов благодаря TTL-кешу!
 
     def test_live_positions_aggregation(self) -> None:
         raw_positions = [

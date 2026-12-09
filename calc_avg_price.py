@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -455,6 +455,29 @@ class ZerionClient:
             print(f"  [Zerion API] Не удалось получить цену fungible {fungible_id}: {exc}", file=sys.stderr)
             return None
 
+    def fetch_fungible_chart(self, fungible_id: str, period: str) -> list[list[float]]:
+        """
+        Загружает график цены токена (day | week | month | year) из Zerion API.
+        Возвращает список точек [[unix_seconds, price], ...].
+        """
+        if not fungible_id:
+            return []
+        url = f"{ZERION_API_BASE}/fungibles/{urllib.parse.quote(fungible_id)}/charts/{period}?currency=usd"
+        try:
+            payload = self._get_json(url)
+            attrs = (payload.get("data") or {}).get("attributes") or {}
+            raw_points = attrs.get("points") or []
+            points: list[list[float]] = []
+            for pt in raw_points:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2 and pt[0] is not None and pt[1] is not None:
+                    p_val = float(pt[1])
+                    if p_val > 0:
+                        points.append([int(pt[0]), p_val])
+            return points
+        except Exception as exc:
+            print(f"  [Zerion API] Не удалось получить график {period} для {fungible_id}: {exc}", file=sys.stderr)
+            return []
+
     def fetch_positions(self, wallet: str, chains: list[str] | None) -> list[dict[str, Any]]:
         # Для Solana Zerion API пока поддерживает только filter[positions]=only_simple (без complex DeFi-позиций)
         positions_filter = "only_simple" if is_solana_wallet(wallet) else "no_filter"
@@ -496,6 +519,29 @@ class ZerionClient:
         except Exception as exc:
             print(f"  [Zerion API] Не удалось получить цену fungible {fungible_id}: {exc}", file=sys.stderr)
             return None
+
+    def fetch_fungible_chart(self, fungible_id: str, period: str) -> list[list[float]]:
+        """
+        Загружает график цены токена (day | week | month | year) из Zerion API.
+        Возвращает список точек [[unix_seconds, price], ...].
+        """
+        if not fungible_id:
+            return []
+        url = f"{ZERION_API_BASE}/fungibles/{urllib.parse.quote(fungible_id)}/charts/{period}?currency=usd"
+        try:
+            payload = self._get_json(url)
+            attrs = (payload.get("data") or {}).get("attributes") or {}
+            raw_points = attrs.get("points") or []
+            points: list[list[float]] = []
+            for pt in raw_points:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2 and pt[0] is not None and pt[1] is not None:
+                    p_val = float(pt[1])
+                    if p_val > 0:
+                        points.append([int(pt[0]), p_val])
+            return points
+        except Exception as exc:
+            print(f"  [Zerion API] Не удалось получить график {period} для {fungible_id}: {exc}", file=sys.stderr)
+            return []
 
 
 def resolve_base_asset(
@@ -2063,21 +2109,50 @@ def calculate_portfolio(
     return states, ledger, gas_spent_native, discovered_lending_contracts
 
 
+# Канонические символы для выбора наиболее ликвидного графика цены (с полной годовой историей)
+CHART_SYMBOL_PRIORITY: dict[str, tuple[str, ...]] = {
+    "BTC": ("WBTC", "BTC", "CBBTC", "TBTC", "ZBTC", "CIRBTC"),
+    "ETH": ("ETH", "WETH"),
+    "GOLD": ("XAUT", "PAXG", "XAUT0"),
+    "SOL": ("SOL", "WSOL"),
+}
+
+
 def collect_fallback_prices_and_fungible_ids(
     txs: list[ParsedTx],
 ) -> tuple[dict[str, Decimal], dict[str, str]]:
     """
-    Собирает последнюю известную цену и Zerion fungible_id для каждого базового актива
-    из истории транзакций (для активов, которых нет в /positions, например JLP в залоге на Solana).
+    Собирает последнюю известную цену и наиболее ликвидный Zerion fungible_id
+    для каждого базового актива из истории транзакций.
     """
     last_prices: dict[str, Decimal] = {}
     fungible_ids: dict[str, str] = {}
+    fungible_prio: dict[str, int] = {}
+
+    def symbol_rank(base: str, symbol: str, fid: str) -> int:
+        # Меньше число = выше приоритет
+        if base == "ETH" and fid == "eth":
+            return 0
+        if base == "BTC" and fid == "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599":
+            return 0
+        if base == "SOL" and fid == "11111111111111111111111111111111":
+            return 0
+        order = CHART_SYMBOL_PRIORITY.get(base)
+        if order:
+            u = symbol.upper()
+            if u in order:
+                return order.index(u) + 1
+        return 50
+
     for tx in txs:
         for t in tx.transfers:
             if not t.base_asset:
                 continue
-            if t.fungible_id:
-                fungible_ids[t.base_asset] = t.fungible_id
+            if t.fungible_id and t.verified:
+                rank = symbol_rank(t.base_asset, t.symbol, t.fungible_id)
+                if t.base_asset not in fungible_ids or rank <= fungible_prio.get(t.base_asset, 999):
+                    fungible_ids[t.base_asset] = t.fungible_id
+                    fungible_prio[t.base_asset] = rank
             if t.price_usd is not None and t.price_usd > ZERO:
                 last_prices[t.base_asset] = t.price_usd
             elif t.quantity > ZERO and t.value_usd > ZERO:
@@ -2417,6 +2492,383 @@ def write_ledger_csv(path: Path, rows: list[LedgerRow]) -> None:
             )
 
 
+def merge_chart_points(
+    existing: list[list[float]],
+    new_points: list[list[float]],
+    max_age_days: int = 400,
+    ref_ts: int | None = None,
+) -> list[list[float]]:
+    """Объединяет и уплотняет точки графика [[ts, price], ...], сохраняя историю до max_age_days."""
+    by_ts: dict[int, float] = {}
+    cutoff = (ref_ts or int(time.time())) - max_age_days * 86400
+    for pt in existing:
+        if len(pt) >= 2 and int(pt[0]) >= cutoff and float(pt[1]) > 0:
+            by_ts[int(pt[0])] = float(pt[1])
+    for pt in new_points:
+        if len(pt) >= 2 and int(pt[0]) >= cutoff and float(pt[1]) > 0:
+            by_ts[int(pt[0])] = float(pt[1])
+
+    sorted_items = sorted(by_ts.items())
+    # Чтобы кеш не раздувался: за последние 48ч оставляем точки не чаще раза в 30 мин, старше — не чаще раза в 6ч
+    if not sorted_items:
+        return []
+    now_ts = sorted_items[-1][0]
+    recent_cutoff = now_ts - 48 * 3600
+    compacted: list[list[float]] = []
+    last_kept_ts = -10**12
+    for idx, (ts, price) in enumerate(sorted_items):
+        is_edge = idx == 0 or idx == len(sorted_items) - 1
+        min_step = 1800 if ts >= recent_cutoff else 6 * 3600
+        if is_edge or (ts - last_kept_ts) >= min_step:
+            compacted.append([ts, price])
+            last_kept_ts = ts
+    return compacted
+
+
+def collect_tx_price_points(txs: list[ParsedTx]) -> dict[str, list[list[float]]]:
+    """Строит резервные точки цен [[ts, price], ...] из самой истории транзакций (для офлайн --from-cache)."""
+    by_base: dict[str, list[list[float]]] = {}
+    for tx in txs:
+        ts = int(tx.mined_at.timestamp())
+        for t in tx.transfers:
+            if not t.base_asset:
+                continue
+            price = t.price_usd
+            if (price is None or price <= ZERO) and t.quantity > ZERO and t.value_usd > ZERO:
+                price = t.value_usd / t.quantity
+            if price is not None and price > ZERO:
+                by_base.setdefault(t.base_asset, []).append([ts, float(price)])
+    return {b: sorted(pts, key=lambda x: x[0]) for b, pts in by_base.items()}
+
+
+def update_price_charts_cache(
+    client: ZerionClient,
+    bases: list[str],
+    fungible_ids: dict[str, str],
+    cached_charts: dict[str, Any],
+    force_refresh: bool = False,
+    day_ttl_seconds: int = 900,
+    year_ttl_seconds: int = 6 * 3600,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Обновляет кеш графиков цен (charts/year + charts/day) только для выбранных топ-активов
+    с учетом TTL, чтобы не дергать Zerion API лишний раз.
+    Возвращает (updated_charts, changed).
+    """
+    updated = dict(cached_charts)
+    now_dt = datetime.now(timezone.utc)
+    now_ts = int(now_dt.timestamp())
+    changed = False
+
+    for base in bases:
+        fid = fungible_ids.get(base)
+        if not fid:
+            continue
+        entry = dict(updated.get(base) or {})
+        existing_pts: list[list[float]] = entry.get("points") or []
+
+        last_year_str = entry.get("year_fetched_at")
+        last_day_str = entry.get("day_fetched_at")
+        need_year = force_refresh or not existing_pts or not last_year_str
+        if not need_year and last_year_str:
+            try:
+                need_year = (now_dt - parse_iso_dt(last_year_str)).total_seconds() >= year_ttl_seconds
+            except Exception:
+                need_year = True
+
+        need_day = force_refresh or not last_day_str
+        if not need_day and last_day_str:
+            try:
+                need_day = (now_dt - parse_iso_dt(last_day_str)).total_seconds() >= day_ttl_seconds
+            except Exception:
+                need_day = True
+
+        if not need_year and not need_day:
+            continue
+
+        new_pts: list[list[float]] = []
+        if need_year:
+            pts_y = client.fetch_fungible_chart(fid, "year")
+            if pts_y:
+                new_pts.extend(pts_y)
+                entry["year_fetched_at"] = now_dt.isoformat()
+        if need_day:
+            pts_d = client.fetch_fungible_chart(fid, "day")
+            if pts_d:
+                new_pts.extend(pts_d)
+                entry["day_fetched_at"] = now_dt.isoformat()
+
+        if new_pts:
+            entry["fungible_id"] = fid
+            entry["points"] = merge_chart_points(existing_pts, new_pts, ref_ts=now_ts)
+            updated[base] = entry
+            changed = True
+
+    return updated, changed
+
+
+def lookup_price_at(
+    points: list[list[float]],
+    target_dt: datetime,
+    max_tolerance_seconds: int,
+) -> Decimal | None:
+    """Находит ближайшую цену к target_dt в пределах max_tolerance_seconds."""
+    if not points:
+        return None
+    target_ts = target_dt.timestamp()
+    best_diff = float("inf")
+    best_price: float | None = None
+    for pt in points:
+        diff = abs(float(pt[0]) - target_ts)
+        if diff < best_diff:
+            best_diff = diff
+            best_price = float(pt[1])
+    if best_price is None or best_diff > max_tolerance_seconds:
+        return None
+    return to_decimal(best_price)
+
+
+def collect_debt_flow_events(
+    txs: list[ParsedTx],
+    discovered_lending_contracts: set[str],
+) -> list[tuple[datetime, Decimal]]:
+    """
+    Возвращает хронологический список изменений тела долга в USD:
+    +amt при займе стейблкоинов, -amt при погашении (Aave V3, Morpho, Jupiter/Kamino Lend).
+    """
+    events: list[tuple[datetime, Decimal]] = []
+    for tx in txs:
+        debt_in = [(t, debt_token_stable_symbol(t.symbol)) for t in tx.transfers if t.direction == "in" and debt_token_stable_symbol(t.symbol)]
+        debt_out = [(t, debt_token_stable_symbol(t.symbol)) for t in tx.transfers if t.direction == "out" and debt_token_stable_symbol(t.symbol)]
+        stable_in = [t for t in tx.transfers if t.direction == "in" and t.symbol.upper() in STABLECOIN_SYMBOLS]
+        stable_out = [t for t in tx.transfers if t.direction == "out" and t.symbol.upper() in STABLECOIN_SYMBOLS]
+
+        delta = ZERO
+        if debt_in or debt_out:
+            if stable_in or stable_out:
+                delta += sum((t.quantity for t in stable_in), ZERO)
+                delta -= sum((t.quantity for t in stable_out), ZERO)
+            elif debt_in and debt_out:
+                delta += sum((t.quantity for t, _ in debt_in), ZERO)
+                delta -= sum((t.quantity for t, _ in debt_out), ZERO)
+            elif debt_out:
+                for t, sym in debt_out:
+                    if not sym:
+                        continue
+                    same_atoken = [
+                        x.quantity
+                        for x in tx.transfers
+                        if x.direction == "out"
+                        and ATOKEN_GENERIC_RE.match(x.symbol)
+                        and x.symbol.upper().endswith(sym)
+                    ]
+                    delta -= sum(same_atoken, ZERO) if same_atoken else t.quantity
+        else:
+            known_label = tx_matched_contract_label(tx, KNOWN_LENDING_CONTRACTS)
+            is_morpho = tx.app_name.lower() == "morpho" or tx_touches_any_address(tx, discovered_lending_contracts)
+            if (known_label or is_morpho) and (stable_in or stable_out):
+                delta += sum((t.quantity for t in stable_in), ZERO)
+                delta -= sum((t.quantity for t in stable_out), ZERO)
+
+        if delta != ZERO:
+            events.append((tx.mined_at, delta))
+    return events
+
+
+PERIOD_DEFINITIONS: list[tuple[str, int, int]] = [
+    # (label, days, max_price_tolerance_seconds)
+    ("24ч", 1, 12 * 3600),
+    ("7д", 7, 36 * 3600),
+    ("30д", 30, 5 * 86400),
+    ("1г", 365, 14 * 86400),
+]
+
+QTY_AFFECTING_ACTIONS = {
+    "DEX_BUY",
+    "BUY_OVERRIDE",
+    "RECEIVE_IN",
+    "CROSS_CHAIN_BUY",
+    "SWAP_BUY",
+    "GMX_REDEEM",
+    "LP_ACQUIRE",
+    "LP_FEE_CLAIM",
+    "DEFI_ACQUIRE",
+    "DEX_SELL",
+    "CROSS_CHAIN_SELL",
+    "SWAP_SELL",
+    "SEND_OUT",
+    "COLLATERAL_REPAY",
+    "BRIDGE",
+    "BRIDGE_OVERRIDE",
+    "WRAP_SWAP",
+}
+
+BUY_FLOW_ACTIONS = {
+    "DEX_BUY",
+    "BUY_OVERRIDE",
+    "RECEIVE_IN",
+    "CROSS_CHAIN_BUY",
+    "SWAP_BUY",
+    "GMX_REDEEM",
+    "LP_ACQUIRE",
+    "LP_FEE_CLAIM",
+    "DEFI_ACQUIRE",
+}
+
+SELL_FLOW_ACTIONS = {
+    "DEX_SELL",
+    "CROSS_CHAIN_SELL",
+    "SWAP_SELL",
+    "SEND_OUT",
+    "COLLATERAL_REPAY",
+}
+
+
+def calculate_period_performance(
+    selected_bases: list[str],
+    ledger: list[LedgerRow],
+    txs: list[ParsedTx],
+    live_qty: dict[str, Decimal],
+    spot_prices: dict[str, Decimal],
+    debt_summary: dict[str, Any] | None,
+    discovered_lending_contracts: set[str],
+    price_charts: dict[str, Any],
+    ref_dt: datetime,
+) -> dict[str, Any]:
+    """
+    Считает результаты портфеля и каждого топ-актива за 24ч, 7д, 30д и 1г:
+    - реконструирует остаток монет и долг на начало периода (обратным ходом от текущих балансов);
+    - отделяет рыночный PnL от чистых вводов/выводов собственного капитала;
+    - считает доходность % по формуле Modified Dietz.
+    """
+    tx_price_fallback = collect_tx_price_points(txs)
+    debt_events = collect_debt_flow_events(txs, discovered_lending_contracts)
+
+    # Предпарсим события ledger с datetime
+    parsed_ledger: list[tuple[datetime, LedgerRow]] = [
+        (parse_iso_dt(r.timestamp), r) for r in ledger
+    ]
+
+    # Текущие итоговые показатели
+    current_tracked_val = sum(
+        (live_qty.get(b, ZERO) * spot_prices.get(b, ZERO) for b in selected_bases),
+        ZERO,
+    )
+    if debt_summary:
+        gross_now = debt_summary["gross_assets_usd"]
+        debt_now = debt_summary["total_debt_usd"]
+        nav_now = debt_summary["net_equity_usd"]
+    else:
+        gross_now = current_tracked_val
+        debt_now = ZERO
+        nav_now = current_tracked_val
+    other_assets_val = max(ZERO, gross_now - current_tracked_val)
+
+    used_tx_fallback = False
+    portfolio_rows: list[dict[str, Any]] = []
+    asset_rows: dict[str, dict[str, dict[str, Any]]] = {b: {} for b in selected_bases}
+
+    for label, days, tol_s in PERIOD_DEFINITIONS:
+        t0 = ref_dt - timedelta(days=days)
+        span_s = max(1.0, (ref_dt - t0).total_seconds())
+
+        v0_tracked = ZERO
+        total_pnl = ZERO
+        total_asset_net_invested = ZERO
+        weighted_own_flows = ZERO
+        period_missing_price = False
+
+        for base in selected_bases:
+            q_now = live_qty.get(base, ZERO)
+            p_now = spot_prices.get(base, ZERO)
+            v_now = q_now * p_now
+
+            # События актива за период (t0, ref_dt]
+            qty_delta_sum = ZERO
+            net_invested = ZERO
+            for ev_dt, row in parsed_ledger:
+                if row.base_asset != base or ev_dt <= t0 or ev_dt > ref_dt:
+                    continue
+                if row.action in QTY_AFFECTING_ACTIONS:
+                    qty_delta_sum += row.qty_delta
+                if row.action in BUY_FLOW_ACTIONS:
+                    net_invested += row.usd_amount
+                    w = Decimal(str(max(0.0, min(1.0, (ref_dt - ev_dt).total_seconds() / span_s))))
+                    weighted_own_flows += row.usd_amount * w
+                elif row.action in SELL_FLOW_ACTIONS:
+                    net_invested -= row.usd_amount
+                    w = Decimal(str(max(0.0, min(1.0, (ref_dt - ev_dt).total_seconds() / span_s))))
+                    weighted_own_flows -= row.usd_amount * w
+
+            q0 = max(ZERO, q_now - qty_delta_sum)
+
+            # Ищем цену на момент t0: сначала в кеше графиков Zerion, затем в истории транзакций
+            chart_pts = (price_charts.get(base) or {}).get("points") or []
+            p0 = lookup_price_at(chart_pts, t0, tol_s)
+            if p0 is None:
+                p0 = lookup_price_at(tx_price_fallback.get(base) or [], t0, max(tol_s, 14 * 86400))
+                if p0 is not None:
+                    used_tx_fallback = True
+            if p0 is None:
+                if q0 == ZERO and q_now > ZERO:
+                    # Актив впервые появился уже внутри периода -> v0 = 0
+                    p0 = ZERO
+                else:
+                    period_missing_price = True
+                    asset_rows[base][label] = {"price_pct": None, "pnl_usd": None}
+                    continue
+
+            v0 = q0 * p0
+            pnl = (v_now - v0) - net_invested
+            price_pct = ((p_now / p0 - Decimal("1")) * Decimal("100")) if (p0 > ZERO and p_now > ZERO) else None
+
+            v0_tracked += v0
+            total_pnl += pnl
+            total_asset_net_invested += net_invested
+            asset_rows[base][label] = {
+                "price_pct": price_pct,
+                "pnl_usd": pnl,
+                "p0": p0,
+                "q0": q0,
+            }
+
+        # Изменение долга за период (t0, ref_dt]
+        debt_delta = ZERO
+        for d_dt, d_amt in debt_events:
+            if t0 < d_dt <= ref_dt:
+                debt_delta += d_amt
+                w = Decimal(str(max(0.0, min(1.0, (ref_dt - d_dt).total_seconds() / span_s))))
+                weighted_own_flows -= d_amt * w
+
+        debt_0 = max(ZERO, debt_now - debt_delta)
+        nav_0 = v0_tracked + other_assets_val - debt_0
+        net_own_flow = total_asset_net_invested - debt_delta
+
+        # Доходность % по Modified Dietz
+        dietz_base = nav_0 + weighted_own_flows
+        if dietz_base <= ZERO:
+            dietz_base = max(nav_0, abs(net_own_flow), nav_now)
+        ret_pct = (total_pnl / dietz_base * Decimal("100")) if (dietz_base > ZERO and not period_missing_price) else None
+
+        portfolio_rows.append(
+            {
+                "label": label,
+                "nav_0": None if period_missing_price else nav_0,
+                "nav_now": nav_now,
+                "net_own_flow": net_own_flow,
+                "pnl_usd": None if period_missing_price else total_pnl,
+                "ret_pct": ret_pct,
+            }
+        )
+
+    return {
+        "ref_dt": ref_dt,
+        "portfolio_rows": portfolio_rows,
+        "asset_rows": asset_rows,
+        "used_tx_fallback": used_tx_fallback,
+    }
+
+
 def select_top_assets(
     states: dict[str, AssetState],
     live_qty: dict[str, Decimal] | None,
@@ -2468,6 +2920,7 @@ def print_report(
     stale_price_bases: set[str] | None = None,
     top_n: int = 10,
     min_usd: Decimal = Decimal("100"),
+    period_perf: dict[str, Any] | None = None,
 ) -> None:
     ordered_bases, hidden_bases = select_top_assets(
         states=states,
@@ -2600,6 +3053,44 @@ def print_report(
 
         if debt_summary.get("estimated_unindexed_markets"):
             print("  * Оценка залога и тела долга по истории tx (Zerion /positions не индексирует Solana DeFi).")
+
+    if period_perf and period_perf.get("portfolio_rows"):
+        print("\n" + "-" * 72)
+        print("ДИНАМИКА ПОРТФЕЛЯ ПО ПЕРИОДАМ (Net Equity / чистый PnL)")
+        print("-" * 72)
+        print(
+            f"  {'Период':<6} | {'NAV было':>11} | {'NAV сейчас':>11} | "
+            f"{'Свои вводы':>11} | {'Чистый PnL':>12} | {'Доходн.':>8}"
+        )
+        for pr in period_perf["portfolio_rows"]:
+            nav0_s = f"${pr['nav_0']:>10,.0f}" if pr["nav_0"] is not None else f"{'н/д':>11}"
+            nav1_s = f"${pr['nav_now']:>10,.0f}"
+            flow_s = f"${pr['net_own_flow']:>+10,.0f}"
+            pnl_s = f"${pr['pnl_usd']:>+11,.0f}" if pr["pnl_usd"] is not None else f"{'н/д':>12}"
+            ret_s = f"{pr['ret_pct']:>+7.1f}%" if pr["ret_pct"] is not None else f"{'н/д':>8}"
+            print(f"  {pr['label']:<6} | {nav0_s} | {nav1_s} | {flow_s} | {pnl_s} | {ret_s}")
+
+        asset_rows = period_perf.get("asset_rows") or {}
+        if asset_rows and ordered_bases:
+            print("\n  Вклад активов (изменение цены % и PnL за период):")
+            print(f"  {'Актив':<6} | {'24ч':<17} | {'7д':<17} | {'30д':<17} | {'1г':<17}")
+            for base in ordered_bases:
+                b_data = asset_rows.get(base) or {}
+                cells: list[str] = []
+                for lbl in ("24ч", "7д", "30д", "1г"):
+                    cell = b_data.get(lbl) or {}
+                    p_pct = cell.get("price_pct")
+                    pnl_u = cell.get("pnl_usd")
+                    if p_pct is not None and pnl_u is not None:
+                        cells.append(f"{p_pct:+.1f}% ({pnl_u:+,.0f}$)")
+                    elif pnl_u is not None:
+                        cells.append(f"({pnl_u:+,.0f}$)")
+                    else:
+                        cells.append("н/д")
+                print(f"  {base:<6} | {cells[0]:<17} | {cells[1]:<17} | {cells[2]:<17} | {cells[3]:<17}")
+
+        if period_perf.get("used_tx_fallback"):
+            print("  * Часть исторических цен взята из транзакций (запустите без --from-cache для точных графиков).")
 
     cex_receives = [r for r in ledger if r.action == "RECEIVE_IN" and r.usd_amount >= Decimal("10")]
     if cex_receives:
@@ -2737,6 +3228,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Отключить авто-обнаружение доп. токенов из позиций (считать только встроенные группы и overrides.json)",
     )
     p.add_argument(
+        "--no-periods",
+        action="store_true",
+        help="Не запрашивать графики цен и не выводить таблицу результатов за 24ч/7д/30д/1г",
+    )
+    p.add_argument(
         "--bridge-window",
         type=int,
         default=120,
@@ -2779,6 +3275,8 @@ def main() -> int:
     raw_txs: list[dict[str, Any]] = []
     raw_positions: list[dict[str, Any]] = []
     cached_extra_spot: dict[str, Decimal] = {}
+    cached_price_charts: dict[str, Any] = {}
+    ref_dt = datetime.now(timezone.utc)
     client: ZerionClient | None = None
     all_saved_wallets: list[str] = []
     all_saved_chains: list[str] = []
@@ -2795,6 +3293,12 @@ def main() -> int:
             for k, v in (cached.get("extra_spot_prices") or {}).items()
             if to_decimal(v) > ZERO
         }
+        cached_price_charts = cached.get("price_charts") or {}
+        if cached.get("fetched_at"):
+            try:
+                ref_dt = parse_iso_dt(cached["fetched_at"])
+            except Exception:
+                pass
         print(f"Загружено из кеша {cache_path}: {len(raw_txs)} транзакций, {len(raw_positions)} позиций.", file=sys.stderr)
     else:
         api_key = args.api_key or os.environ.get("ZERION_API_KEY", "").strip()
@@ -2805,11 +3309,13 @@ def main() -> int:
         cached_txs: list[dict[str, Any]] = []
         cached_wallets: set[str] = set()
         cached_chains: set[str] = set()
-        if cache_path.exists() and not args.full_refresh:
+        if cache_path.exists():
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            cached_txs = cached.get("transactions") or []
-            cached_wallets = {normalize_id(w) for w in (cached.get("wallets") or [])}
-            cached_chains = {c.lower() for c in (cached.get("chains") or [])}
+            cached_price_charts = cached.get("price_charts") or {}
+            if not args.full_refresh:
+                cached_txs = cached.get("transactions") or []
+                cached_wallets = {normalize_id(w) for w in (cached.get("wallets") or [])}
+                cached_chains = {c.lower() for c in (cached.get("chains") or [])}
 
         client = ZerionClient(api_key=api_key)
         fetched_txs: list[dict[str, Any]] = []
@@ -2884,6 +3390,7 @@ def main() -> int:
                     "chains": all_saved_chains,
                     "transactions": raw_txs,
                     "positions": raw_positions,
+                    "price_charts": cached_price_charts,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2986,6 +3493,56 @@ def main() -> int:
                     }
                 )
 
+    # Расчет результатов за 24ч / 7д / 30д / 1г (с кешированием исторических графиков цен)
+    period_perf: dict[str, Any] | None = None
+    if not args.no_periods and filtered_positions:
+        selected_bases, _ = select_top_assets(
+            states=states,
+            live_qty=live_qty,
+            spot_prices=spot_prices,
+            top_n=args.top,
+            min_usd=min_usd,
+        )
+        # Также собираем fungible_id из текущих позиций (на случай, если по активу мало tx)
+        for p in filtered_positions:
+            attrs = p.get("attributes") or {}
+            fi = attrs.get("fungible_info") or {}
+            sym = (fi.get("symbol") or "").strip()
+            fid = str(fi.get("id") or "").strip()
+            b = resolve_base_asset(sym, "", symbol_map, contract_map)
+            if b and fid and b not in fungible_ids:
+                fungible_ids[b] = fid
+
+        if client is not None and selected_bases:
+            print(
+                f"Обновляю кеш графиков цен для {', '.join(selected_bases)}...",
+                file=sys.stderr,
+            )
+            cached_price_charts, charts_changed = update_price_charts_cache(
+                client=client,
+                bases=selected_bases,
+                fungible_ids=fungible_ids,
+                cached_charts=cached_price_charts,
+                force_refresh=args.full_refresh,
+            )
+            if charts_changed and cache_path.exists():
+                cached_obj = json.loads(cache_path.read_text(encoding="utf-8"))
+                cached_obj["price_charts"] = cached_price_charts
+                cache_path.write_text(json.dumps(cached_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if selected_bases:
+            period_perf = calculate_period_performance(
+                selected_bases=selected_bases,
+                ledger=ledger,
+                txs=parsed_txs,
+                live_qty=live_qty,
+                spot_prices=spot_prices,
+                debt_summary=debt_summary,
+                discovered_lending_contracts=discovered_lending_contracts,
+                price_charts=cached_price_charts,
+                ref_dt=ref_dt,
+            )
+
     csv_path = Path(args.csv_out)
     write_ledger_csv(csv_path, ledger)
     print(f"Детальный лог операций сохранен в: {csv_path}", file=sys.stderr)
@@ -3001,6 +3558,7 @@ def main() -> int:
         stale_price_bases=stale_price_bases,
         top_n=args.top,
         min_usd=min_usd,
+        period_perf=period_perf,
     )
     return 0
 

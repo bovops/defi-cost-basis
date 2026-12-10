@@ -325,7 +325,14 @@ class LedgerRow:
 
 
 class ZerionClient:
-    def __init__(self, api_key: str, timeout: int = 30, max_retries: int = 4):
+    def __init__(
+        self,
+        api_key: str,
+        timeout: int = 30,
+        max_retries: int = 5,
+        min_request_interval: float = 0.65,
+        chart_request_interval: float = 1.1,
+    ):
         token = base64.b64encode(f"{api_key}:".encode("utf-8")).decode("ascii")
         self.headers = {
             "Accept": "application/json",
@@ -334,15 +341,38 @@ class ZerionClient:
         }
         self.timeout = timeout
         self.max_retries = max_retries
+        self._request_interval = max(0.0, float(min_request_interval))
+        self._chart_interval = max(self._request_interval, float(chart_request_interval))
+        self._last_request_ts = 0.0
+
+    def _pace_request(self, url: str) -> None:
+        interval = self._chart_interval if "/charts/" in url else self._request_interval
+        if interval > 0.0 and self._last_request_ts > 0.0:
+            elapsed = time.monotonic() - self._last_request_ts
+            if elapsed < interval:
+                time.sleep(interval - elapsed)
+
+    @staticmethod
+    def _parse_retry_after(header_val: str | None) -> float | None:
+        if not header_val:
+            return None
+        try:
+            val = float(header_val.strip())
+            return val if val > 0 else None
+        except ValueError:
+            return None
 
     def _get_json(self, url: str) -> dict[str, Any]:
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
+            self._pace_request(url)
             req = urllib.request.Request(url, headers=self.headers, method="GET")
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    self._last_request_ts = time.monotonic()
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
+                self._last_request_ts = time.monotonic()
                 last_err = exc
                 body = ""
                 try:
@@ -350,8 +380,13 @@ class ZerionClient:
                 except Exception:
                     pass
                 if exc.code == 429 or exc.code >= 500:
-                    retry_after = exc.headers.get("Retry-After")
-                    wait_s = float(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt) * 1.5
+                    retry_after = self._parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+                    wait_s = retry_after if retry_after is not None else (2 ** attempt) * 1.5
+                    if exc.code == 429:
+                        # Адаптивно увеличиваем паузу между последующими запросами,
+                        # чтобы не ловить каскадные HTTP 429 подряд.
+                        self._request_interval = min(3.0, max(self._request_interval * 1.5, 1.2))
+                        self._chart_interval = max(self._chart_interval, self._request_interval)
                     print(
                         f"[Zerion API] HTTP {exc.code}, повтор через {wait_s:.1f}с...",
                         file=sys.stderr,
@@ -360,6 +395,7 @@ class ZerionClient:
                     continue
                 raise RuntimeError(f"Zerion API HTTP {exc.code} для {url}: {body}") from exc
             except urllib.error.URLError as exc:
+                self._last_request_ts = time.monotonic()
                 last_err = exc
                 wait_s = (2 ** attempt) * 1.5
                 print(
@@ -436,8 +472,6 @@ class ZerionClient:
 
             next_url = (payload.get("links") or {}).get("next")
             url = next_url
-            if url:
-                time.sleep(0.25)
 
         return all_items
 
@@ -501,8 +535,6 @@ class ZerionClient:
                 item["_wallet"] = normalize_id(wallet)
             all_items.extend(items)
             url = (payload.get("links") or {}).get("next")
-            if url:
-                time.sleep(0.2)
 
         return all_items
 
@@ -2039,6 +2071,7 @@ def calculate_portfolio(
             if net_q > ZERO:
                 syms = ",".join(sorted({t.symbol for t in in_items}))
                 is_dex_buy = tx.operation_type == "trade" or other_out_usd > ZERO or bool(other_out)
+                gas_for_buy = tx.fee_usd
 
                 if override and "usd_cost" in override:
                     usd_cost = to_decimal(override["usd_cost"])
@@ -2049,14 +2082,44 @@ def calculate_portfolio(
                     note = override.get("note", "Ручная цена за монету из overrides.json")
                     action = "BUY_OVERRIDE"
                 elif is_dex_buy:
-                    # Для DEX берем потраченную сумму (например, USDC), чтобы учесть спред/комиссию пула.
-                    # Если other_out пуст (например, claim LP-комиссий с op=trade), берем in_usd.
-                    usd_cost = other_out_usd if other_out_usd > ZERO else in_usd
+                    # Проверяем, не является ли транзакция Zap/LP-депозитом (например, долив USDC
+                    # в существующую LP-позицию через роутер с возвратом пылевой сдачи cbBTC/WETH):
+                    # если у входящего актива есть известная рыночная цена, а потраченный стейбл
+                    # в >=5 раз (и минимум на $5) превышает рыночную стоимость полученных монет,
+                    # нельзя приписывать всю сумму депозита этой сдаче.
+                    has_in_price = any(
+                        (t.price_usd is not None and t.price_usd > ZERO) or t.value_usd > ZERO
+                        for t in in_items
+                    )
+                    in_market_usd = sum(
+                        (
+                            t.value_usd
+                            if t.value_usd > ZERO
+                            else (t.quantity * t.price_usd if (t.price_usd is not None and t.price_usd > ZERO) else ZERO)
+                        )
+                        for t in in_items
+                    )
+                    net_market_usd = (in_market_usd * (net_q / in_q)) if in_q > ZERO else ZERO
+                    is_zap_dust = (
+                        has_in_price
+                        and other_out_usd > ZERO
+                        and (other_out_usd - net_market_usd) >= Decimal("5")
+                        and (net_market_usd == ZERO or other_out_usd >= net_market_usd * Decimal("5"))
+                    )
                     spent_syms = ",".join(sorted({t.symbol for t in other_out})) or (
                         f"{tx.app_name} LP/reward" if tx.app_name else "USD"
                     )
-                    note = f"DEX покупка за {spent_syms}"
-                    action = "DEX_BUY"
+                    if is_zap_dust:
+                        usd_cost = net_market_usd
+                        gas_for_buy = ZERO
+                        note = f"Сдача с Zap/LP депозита ({spent_syms}, учтена по рыночной цене остатка)"
+                        action = "ZAP_DUST"
+                    else:
+                        # Для DEX берем потраченную сумму (например, USDC), чтобы учесть спред/комиссию пула.
+                        # Если other_out пуст (например, claim LP-комиссий с op=trade), берем in_usd.
+                        usd_cost = other_out_usd if other_out_usd > ZERO else in_usd
+                        note = f"DEX покупка за {spent_syms}"
+                        action = "DEX_BUY"
                 else:
                     usd_cost = in_usd
                     src = f" ({tx.app_name})" if tx.app_name else ""
@@ -2068,7 +2131,7 @@ def calculate_portfolio(
                     base=base,
                     qty=net_q,
                     usd_cost=usd_cost,
-                    gas_usd=tx.fee_usd,
+                    gas_usd=gas_for_buy,
                     symbols=syms,
                     action=action,
                     note=note,
@@ -2560,6 +2623,7 @@ def update_price_charts_cache(
     now_ts = int(now_dt.timestamp())
     changed = False
 
+    pending: list[tuple[str, str, dict[str, Any], list[list[float]], bool, bool]] = []
     for base in bases:
         fid = fungible_ids.get(base)
         if not fid:
@@ -2583,9 +2647,16 @@ def update_price_charts_cache(
             except Exception:
                 need_day = True
 
-        if not need_year and not need_day:
-            continue
+        if need_year or need_day:
+            pending.append((base, fid, entry, existing_pts, need_year, need_day))
 
+    if pending:
+        print(
+            f"Обновляю кеш графиков цен для {', '.join(item[0] for item in pending)}...",
+            file=sys.stderr,
+        )
+
+    for base, fid, entry, existing_pts, need_year, need_day in pending:
         new_pts: list[list[float]] = []
         if need_year:
             pts_y = client.fetch_fungible_chart(fid, "year")
@@ -2693,6 +2764,7 @@ QTY_AFFECTING_ACTIONS = {
     "LP_ACQUIRE",
     "LP_FEE_CLAIM",
     "DEFI_ACQUIRE",
+    "ZAP_DUST",
     "DEX_SELL",
     "CROSS_CHAIN_SELL",
     "SWAP_SELL",
@@ -2713,6 +2785,7 @@ BUY_FLOW_ACTIONS = {
     "LP_ACQUIRE",
     "LP_FEE_CLAIM",
     "DEFI_ACQUIRE",
+    "ZAP_DUST",
 }
 
 SELL_FLOW_ACTIONS = {
@@ -3514,10 +3587,6 @@ def main() -> int:
                 fungible_ids[b] = fid
 
         if client is not None and selected_bases:
-            print(
-                f"Обновляю кеш графиков цен для {', '.join(selected_bases)}...",
-                file=sys.stderr,
-            )
             cached_price_charts, charts_changed = update_price_charts_cache(
                 client=client,
                 bases=selected_bases,

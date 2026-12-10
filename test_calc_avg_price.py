@@ -81,9 +81,10 @@ def make_transfer(
     chain: str = "ethereum",
     address: str = "",
     verified: bool = True,
+    price_usd: str | None = None,
 ) -> dict:
     impls = [{"chain_id": chain, "address": address}] if address else []
-    return {
+    tr = {
         "direction": direction,
         "sender": sender,
         "recipient": recipient,
@@ -95,6 +96,9 @@ def make_transfer(
             "implementations": impls,
         },
     }
+    if price_usd is not None:
+        tr["price"] = price_usd
+    return tr
 
 
 class TestPortfolioCalculation(unittest.TestCase):
@@ -1103,6 +1107,158 @@ class TestPortfolioCalculation(unittest.TestCase):
         self.assertEqual(live_qty["BTC"], Decimal("1.5"))
         self.assertEqual(spot["BTC"], Decimal("90000"))
         self.assertEqual(len(breakdown), 2)
+
+    def test_zap_lp_dust_refund_not_counted_as_full_dex_buy(self) -> None:
+        raw_txs = [
+            # 1. Нормальная DEX-покупка 0.02 cbBTC за 2000 USDC
+            make_tx(
+                tx_hash="0xzap_1_real_buy",
+                chain="base",
+                mined_at="2025-09-24T11:34:15Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "USDC", "2000", "2000", sender=WALLET, recipient=OTHER, chain="base"),
+                    make_transfer("in", "cbBTC", "0.02", "2000", chain="base", price_usd="100000"),
+                ],
+                fee_usd="0.10",
+            ),
+            # 2. Долив 600 USDC через Zap-контракт в существующую LP-позицию со сдачей 0.00001015 cbBTC ($1.16)
+            make_tx(
+                tx_hash="0xzap_2_btc_dust",
+                chain="base",
+                mined_at="2025-09-24T17:32:47Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "USDC", "600", "599.78", sender=WALLET, recipient=OTHER, chain="base"),
+                    make_transfer("in", "cbBTC", "0.00001015", "1.16", chain="base", price_usd="114285"),
+                ],
+                fee_usd="0.08",
+            ),
+            # 3. Долив 500 USDC через Zap со сдачей 12 wei WETH (value=0, но price известен)
+            make_tx(
+                tx_hash="0xzap_3_eth_wei_dust",
+                chain="base",
+                mined_at="2025-09-24T18:00:00Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "USDC", "500", "499.80", sender=WALLET, recipient=OTHER, chain="base"),
+                    make_transfer("in", "WETH", "0.000000000000000012", "0", chain="base", price_usd="4626.86"),
+                ],
+                fee_usd="0.05",
+            ),
+            # 4. Обычная DEX-покупка ETH, где у токена нет цены Zerion (value=None, price=None) — берем other_out_usd
+            make_tx(
+                tx_hash="0xzap_4_no_price_real_buy",
+                chain="base",
+                mined_at="2025-09-24T19:00:00Z",
+                operation_type="trade",
+                transfers=[
+                    make_transfer("out", "USDC", "1000", "1000", sender=WALLET, recipient=OTHER, chain="base"),
+                    make_transfer("in", "ETH", "0.25", None, chain="base"),
+                ],
+                fee_usd="0.20",
+            ),
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, ledger, _, _ = calculate_portfolio(
+            txs=parsed,
+            user_wallets={WALLET},
+            overrides={},
+            include_gas=True,
+        )
+
+        btc = states["BTC"]
+        self.assertEqual(btc.quantity, Decimal("0.02001015"))
+        # Себестоимость: 2000 + 0.10 (газ покупки) + 1.16 (рыночная цена сдачи, без $599.78 и без $0.08 газа LP)
+        self.assertEqual(btc.total_cost_usd, Decimal("2001.26"))
+        self.assertEqual(btc.total_gas_usd, Decimal("0.10"))
+
+        eth = states["ETH"]
+        self.assertAlmostEqual(float(eth.total_cost_usd), 1000.20, places=6)
+        self.assertEqual(eth.total_gas_usd, Decimal("0.20"))
+
+        by_hash = {r.tx_hash: r for r in ledger}
+        self.assertEqual(by_hash["0xzap_1_real_buy"].action, "DEX_BUY")
+        self.assertEqual(by_hash["0xzap_2_btc_dust"].action, "ZAP_DUST")
+        self.assertEqual(by_hash["0xzap_2_btc_dust"].usd_amount, Decimal("1.16"))
+        self.assertEqual(by_hash["0xzap_2_btc_dust"].gas_usd, Decimal("0"))
+        self.assertEqual(by_hash["0xzap_3_eth_wei_dust"].action, "ZAP_DUST")
+        self.assertLess(by_hash["0xzap_3_eth_wei_dust"].usd_amount, Decimal("0.01"))
+        self.assertEqual(by_hash["0xzap_4_no_price_real_buy"].action, "DEX_BUY")
+        self.assertEqual(by_hash["0xzap_4_no_price_real_buy"].usd_amount, Decimal("1000.20"))
+
+    def test_zerion_client_rate_limit_pacing_and_429_backoff(self) -> None:
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        client = ZerionClient(
+            api_key="test_key",
+            min_request_interval=0.65,
+            chart_request_interval=1.1,
+        )
+
+        clock = [100.0]
+        sleeps: list[float] = []
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(round(sec, 3))
+            clock[0] += sec
+
+        class FakeResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        call_count = [0]
+
+        def fake_urlopen(req: object, timeout: int = 30) -> FakeResp:
+            call_count[0] += 1
+            if call_count[0] == 3:
+                raise urllib.error.HTTPError(
+                    url="https://api.zerion.io/v1/fungibles/btc/charts/day",
+                    code=429,
+                    msg="Too Many Requests",
+                    hdrs={"Retry-After": "2.5"},
+                    fp=io.BytesIO(b"rate limit"),
+                )
+            return FakeResp(b'{"data": []}')
+
+        with (
+            patch("calc_avg_price.time.monotonic", side_effect=fake_monotonic),
+            patch("calc_avg_price.time.sleep", side_effect=fake_sleep),
+            patch("calc_avg_price.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            # 1-й запрос: без паузы
+            client._get_json("https://api.zerion.io/v1/wallets/0x1/positions/")
+            self.assertEqual(sleeps, [])
+
+            # 2-й запрос (chart): должен выдержать chart_request_interval = 1.1с
+            client._get_json("https://api.zerion.io/v1/fungibles/eth/charts/day")
+            self.assertEqual(sleeps, [1.1])
+
+            # 3-й запрос (chart): пауза 1.1с -> HTTP 429 с Retry-After: 2.5 -> пауза 2.5с -> retry без двойного ожидания
+            client._get_json("https://api.zerion.io/v1/fungibles/btc/charts/day")
+            self.assertEqual(sleeps, [1.1, 1.1, 2.5])
+            self.assertGreaterEqual(client._request_interval, 1.2)
+            self.assertGreaterEqual(client._chart_interval, 1.2)
+
+            # 4-й запрос после 429 уже идёт с увеличенной паузой >= 1.2с
+            client._get_json("https://api.zerion.io/v1/fungibles/sol/charts/day")
+            self.assertEqual(len(sleeps), 4)
+            self.assertGreaterEqual(sleeps[-1], 1.2)
 
 
 if __name__ == "__main__":

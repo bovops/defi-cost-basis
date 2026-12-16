@@ -120,10 +120,19 @@ KNOWN_PURE_DEX_APPS = {
     "mayan",
 }
 
-# Relay Router & OP Stack L2StandardBridge
+# Канонические L2 -> L1 мосты (OP Stack / Arbitrum с 7-дневным challenge period)
+KNOWN_CANONICAL_L2_BRIDGE_CONTRACTS: dict[str, str] = {
+    "0x4200000000000000000000000000000000000010": "OP Bridge",   # OP Stack L2StandardBridge (Celo/Base/OP/etc.)
+    "0x4200000000000000000000000000000000000016": "OP Bridge",   # OP Stack L2ToL1MessagePasser (native ETH)
+    "0x0000000000000000000000000000000000000064": "Arb Bridge",  # Arbitrum ArbSys (native ETH withdrawal)
+    "0x5288c571fd7ad117bea99bf60fe0846c4e84f933": "Arb Bridge",  # Arbitrum L2GatewayRouter (ERC-20 withdrawal)
+}
+DEFAULT_CANONICAL_BRIDGE_MAX_DAYS = 30
+
+# Relay Router & канонические L2-мосты
 KNOWN_CROSS_CHAIN_CONTRACTS = {
     "0x0000000000001ff3684f28c67538d4d072c22734",  # Relay Router
-    "0x4200000000000000000000000000000000000010",  # OP Stack L2StandardBridge
+    *KNOWN_CANONICAL_L2_BRIDGE_CONTRACTS.keys(),
 }
 
 AAVE_ATOKEN_RE = re.compile(
@@ -796,10 +805,11 @@ def detect_cross_chain_bridges(
     max_window_minutes: int = 120,
     min_ratio: Decimal = Decimal("0.95"),
     max_ratio: Decimal = Decimal("1.005"),
+    canonical_bridge_max_days: int = DEFAULT_CANONICAL_BRIDGE_MAX_DAYS,
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
     """
     Находит пары send/execute/burn (сеть A) -> receive/mint (сеть B) для одного базового актива
-    и помечает их как бридж. Поддерживает и 7-дневные канонические выводы L2 -> Ethereum.
+    и помечает их как бридж. Поддерживает и канонические выводы L2 -> Ethereum (7+ дней).
     """
     candidates_send: list[tuple[int, ParsedTx, str, Decimal]] = []
     candidates_recv: list[tuple[int, ParsedTx, str, Decimal]] = []
@@ -845,11 +855,15 @@ def detect_cross_chain_bridges(
 
             delta_s = (r_tx.mined_at - s_tx.mined_at).total_seconds()
             is_canonical_l2_exit = (
-                s_tx.operation_type == "burn"
-                and s_tx.chain != "ethereum"
+                s_tx.chain != "ethereum"
                 and r_tx.chain == "ethereum"
+                and (
+                    s_tx.operation_type == "burn"
+                    or s_tx.sent_to in KNOWN_CANONICAL_L2_BRIDGE_CONTRACTS
+                )
             )
-            max_s = (8 * 24 * 3600) if is_canonical_l2_exit else (max_window_minutes * 60)
+            canonical_window_days = max(8, canonical_bridge_max_days)
+            max_s = (canonical_window_days * 24 * 3600) if is_canonical_l2_exit else (max_window_minutes * 60)
             if delta_s < -60 or delta_s > max_s:
                 continue
 
@@ -884,6 +898,191 @@ def detect_cross_chain_bridges(
             }
 
     return bridge_info
+
+
+def _canonical_stable_family(symbol: str) -> str:
+    u = symbol.strip().upper()
+    if u in {"USDT", "USDT0"}:
+        return "USDT"
+    if u in {"USDC", "USDBC", "AXLUSDC"}:
+        return "USDC"
+    return u
+
+
+def detect_pending_canonical_bridges(
+    txs: list[ParsedTx],
+    already_paired: set[tuple[str, str, str]],
+    overrides: dict[str, Any] | None = None,
+    ref_dt: datetime | None = None,
+    max_age_days: int = DEFAULT_CANONICAL_BRIDGE_MAX_DAYS,
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """
+    Находит незавершённые выводы через канонические L2 -> Ethereum мосты (OP Stack, Arbitrum),
+    которые были отправлены на L2, но ещё не получили парную транзакцию receive/mint на Ethereum.
+    Защищено окном max_age_days (чтобы очень старые выводы на сторонние адреса не висели «в пути» вечно).
+    """
+    if max_age_days <= 0:
+        return {}
+
+    overrides = overrides or {}
+    tx_overrides: dict[str, dict[str, Any]] = {
+        normalize_id(k): v for k, v in (overrides.get("tx_overrides") or {}).items()
+    }
+    canonical_contracts = dict(KNOWN_CANONICAL_L2_BRIDGE_CONTRACTS)
+    for addr, label in (overrides.get("canonical_bridge_contracts") or {}).items():
+        canonical_contracts[normalize_id(addr)] = str(label or "L2 Bridge")
+
+    effective_ref_dt = ref_dt or max((tx.mined_at for tx in txs), default=None)
+    if effective_ref_dt is None:
+        return {}
+    max_age_s = max_age_days * 24 * 3600
+
+    # Индекс входящих стейблов на Ethereum для проверки, что стейбл-вывод из L2 ещё не был заклеймлен
+    l1_stable_receives: list[tuple[int, ParsedTx, str, Decimal]] = []
+    for idx, tx in enumerate(txs):
+        if tx.chain != "ethereum" or tx.operation_type not in {"receive", "mint"}:
+            continue
+        for t in tx.transfers:
+            if t.direction == "in" and t.base_asset is None and t.symbol.upper() in STABLECOIN_SYMBOLS:
+                l1_stable_receives.append((idx, tx, _canonical_stable_family(t.symbol), t.quantity))
+    used_l1_stable_recvs: set[int] = set()
+
+    pending_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for tx in txs:
+        tx_key = (tx.chain, tx.tx_hash, tx.wallet)
+        if tx_key in already_paired:
+            continue
+        if tx.chain in {"ethereum", "solana"}:
+            continue
+        if tx.has_nft_in or tx.has_nft_out:
+            continue
+        if tx.app_name.lower() in KNOWN_LENDING_APPS or tx_matched_contract_label(tx, KNOWN_LENDING_CONTRACTS):
+            continue
+
+        override = tx_overrides.get(tx.tx_hash)
+        ov_action = (override.get("action") or "").lower() if override else ""
+        if ov_action in {"ignore", "buy", "sell", "send", "bridge"}:
+            continue
+
+        is_manual_pending = ov_action == "bridge_pending"
+        bridge_name = canonical_contracts.get(tx.sent_to)
+        if not bridge_name:
+            for t in tx.transfers:
+                if t.direction == "out" and t.recipient in canonical_contracts:
+                    bridge_name = canonical_contracts[t.recipient]
+                    break
+        if not bridge_name and not is_manual_pending:
+            continue
+        if not is_manual_pending and tx.operation_type not in {"burn", "send", "execute", "bridge"}:
+            continue
+
+        age_s = (effective_ref_dt - tx.mined_at).total_seconds()
+        if not is_manual_pending and (age_s < -300 or age_s > max_age_s):
+            continue
+
+        has_in = any(t.direction == "in" for t in tx.transfers)
+        if has_in:
+            continue
+
+        out_items: list[dict[str, Any]] = []
+        for t in tx.transfers:
+            if t.direction != "out" or t.quantity <= ZERO:
+                continue
+            if t.base_asset is not None:
+                out_items.append(
+                    {
+                        "base_asset": t.base_asset,
+                        "symbol": t.symbol,
+                        "quantity": t.quantity,
+                        "value_usd": t.value_usd,
+                        "is_stable": False,
+                    }
+                )
+            elif t.symbol.upper() in STABLECOIN_SYMBOLS:
+                # Проверяем, не был ли этот стейбл уже получен на Ethereum
+                fam = _canonical_stable_family(t.symbol)
+                claimed_idx: int | None = None
+                for r_idx, r_tx, r_fam, r_qty in l1_stable_receives:
+                    if r_idx in used_l1_stable_recvs or r_fam != fam:
+                        continue
+                    dt_s = (r_tx.mined_at - tx.mined_at).total_seconds()
+                    if dt_s < -60 or dt_s > max_age_s:
+                        continue
+                    ratio = r_qty / t.quantity
+                    if Decimal("0.99") <= ratio <= Decimal("1.005"):
+                        claimed_idx = r_idx
+                        break
+                if claimed_idx is not None:
+                    used_l1_stable_recvs.add(claimed_idx)
+                    continue
+                out_items.append(
+                    {
+                        "base_asset": None,
+                        "symbol": t.symbol,
+                        "quantity": t.quantity,
+                        "value_usd": t.value_usd if t.value_usd > ZERO else t.quantity,
+                        "is_stable": True,
+                    }
+                )
+
+        if not out_items:
+            continue
+
+        pending_map[tx_key] = {
+            "role": "bridge_pending",
+            "bridge_name": bridge_name or (override.get("note") if override else None) or "L2 Bridge",
+            "chain": tx.chain,
+            "target_chain": "ethereum",
+            "tx_hash": tx.tx_hash,
+            "mined_at": tx.mined_at,
+            "items": out_items,
+        }
+
+    return pending_map
+
+
+def collect_pending_canonical_bridges(
+    txs: list[ParsedTx],
+    overrides: dict[str, Any] | None = None,
+    bridge_window_minutes: int = 120,
+    ref_dt: datetime | None = None,
+    canonical_bridge_max_days: int = DEFAULT_CANONICAL_BRIDGE_MAX_DAYS,
+) -> list[dict[str, Any]]:
+    """
+    Возвращает плоский список незавершённых позиций в канонических L2 -> Ethereum мостах
+    для добавления в live_qty / live_breakdown / Gross Assets / NAV.
+    """
+    bridge_map = detect_cross_chain_bridges(
+        txs,
+        max_window_minutes=bridge_window_minutes,
+        canonical_bridge_max_days=canonical_bridge_max_days,
+    )
+    pending_map = detect_pending_canonical_bridges(
+        txs=txs,
+        already_paired=set(bridge_map.keys()),
+        overrides=overrides,
+        ref_dt=ref_dt,
+        max_age_days=canonical_bridge_max_days,
+    )
+    flat: list[dict[str, Any]] = []
+    for info in pending_map.values():
+        for item in info["items"]:
+            flat.append(
+                {
+                    "tx_hash": info["tx_hash"],
+                    "chain": info["chain"],
+                    "target_chain": info["target_chain"],
+                    "bridge_name": info["bridge_name"],
+                    "mined_at": info["mined_at"],
+                    "base_asset": item["base_asset"],
+                    "symbol": item["symbol"],
+                    "quantity": item["quantity"],
+                    "value_usd": item["value_usd"],
+                    "is_stable": item["is_stable"],
+                }
+            )
+    return flat
 
 
 def detect_cross_chain_swaps(
@@ -1251,6 +1450,8 @@ def calculate_portfolio(
     include_gas: bool = True,
     bridge_window_minutes: int = 120,
     yield_at_market: bool = False,
+    ref_dt: datetime | None = None,
+    canonical_bridge_max_days: int = DEFAULT_CANONICAL_BRIDGE_MAX_DAYS,
 ) -> tuple[dict[str, AssetState], list[LedgerRow], dict[str, Decimal], set[str]]:
     states: dict[str, AssetState] = {}
     ledger: list[LedgerRow] = []
@@ -1282,15 +1483,32 @@ def calculate_portfolio(
             if tx.sent_to:
                 discovered_lending_contracts.add(tx.sent_to)
 
-    bridge_map = detect_cross_chain_bridges(txs, max_window_minutes=bridge_window_minutes)
-    cross_swap_map = detect_cross_chain_swaps(
+    bridge_map = detect_cross_chain_bridges(
+        txs,
+        max_window_minutes=bridge_window_minutes,
+        canonical_bridge_max_days=canonical_bridge_max_days,
+    )
+    pending_bridge_map = detect_pending_canonical_bridges(
         txs=txs,
         already_paired=set(bridge_map.keys()) | supply_borrow_keys | repay_withdraw_keys,
+        overrides=overrides,
+        ref_dt=ref_dt,
+        max_age_days=canonical_bridge_max_days,
+    )
+    cross_swap_map = detect_cross_chain_swaps(
+        txs=txs,
+        already_paired=set(bridge_map.keys()) | set(pending_bridge_map.keys()) | supply_borrow_keys | repay_withdraw_keys,
         discovered_lending_contracts=discovered_lending_contracts,
     )
     gmx_map = detect_gmx_orders(
         txs=txs,
-        already_paired=set(bridge_map.keys()) | set(cross_swap_map.keys()) | supply_borrow_keys | repay_withdraw_keys,
+        already_paired=(
+            set(bridge_map.keys())
+            | set(pending_bridge_map.keys())
+            | set(cross_swap_map.keys())
+            | supply_borrow_keys
+            | repay_withdraw_keys
+        ),
     )
 
     def apply_wrapper_delta(state: AssetState, chain: str, symbol: str, delta: Decimal) -> None:
@@ -1642,6 +1860,28 @@ def calculate_portfolio(
                         action="BRIDGE_OVERRIDE",
                         note=override.get("note", "Ручная пометка bridge"),
                     )
+            continue
+
+        # 2a. Незавершённый канонический L2 -> Ethereum бридж (токены в пути, например 7-дневный вывод OP Stack/Arbitrum)
+        pb_info = pending_bridge_map.get(tx_key)
+        if pb_info and not (override and override.get("action") in {"buy", "sell", "send"}):
+            for base, items in sorted(out_by_base.items()):
+                for t in items:
+                    apply_wrapper_delta(get_state(base), tx.chain, t.symbol, -t.quantity)
+                out_q = sum((t.quantity for t in items), ZERO)
+                syms = ",".join(sorted({t.symbol for t in items}))
+                record_neutral(
+                    tx=tx,
+                    base=base,
+                    qty_delta=ZERO,
+                    gas_usd=tx.fee_usd,
+                    symbols=syms,
+                    action="BRIDGE_PENDING",
+                    note=(
+                        f"В пути ({pb_info['bridge_name']}: {tx.chain} -> {pb_info['target_chain']}, "
+                        f"{out_q:.6f} {syms}; себестоимость сохранена)"
+                    ),
+                )
             continue
 
         # 3. Кросс-чейн своп (Relay, LI.FI, Squid, Across, Socket и др.)
@@ -2228,6 +2468,7 @@ def summarize_debt_and_leverage(
     raw_positions: list[dict[str, Any]],
     discovered_lending_contracts: set[str],
     spot_prices: dict[str, Decimal] | None = None,
+    pending_bridges: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Считает сводку по долгу в стейблкоинах, LTV по рынкам (сеть + протокол),
@@ -2424,6 +2665,25 @@ def summarize_debt_and_leverage(
     # Включаем неиндексируемые DeFi-лендинги (например, Solana Jupiter Lend) в общие итоги портфеля и таблицу рынков
     gross_assets_usd += unindexed_collateral_usd
     total_debt_usd += unindexed_debt_usd
+
+    # Включаем активы, находящиеся в пути в канонических L2 -> Ethereum мостах
+    in_transit_assets_usd = ZERO
+    for pb in pending_bridges or []:
+        pb_base = pb.get("base_asset")
+        pb_qty = to_decimal(pb.get("quantity"))
+        if pb_qty <= ZERO:
+            continue
+        if pb_base:
+            pb_val = pb_qty * prices_lookup.get(pb_base, ZERO)
+            if pb_val <= ZERO:
+                pb_val = to_decimal(pb.get("value_usd"))
+        else:
+            pb_val = to_decimal(pb.get("value_usd"))
+            if pb_val <= ZERO:
+                pb_val = pb_qty
+        in_transit_assets_usd += pb_val
+    gross_assets_usd += in_transit_assets_usd
+
     for m in estimated_unindexed_markets:
         if m["debt_usd"] > ZERO:
             active_debt_markets.append(
@@ -2455,6 +2715,7 @@ def summarize_debt_and_leverage(
         "estimated_unindexed_markets": estimated_unindexed_markets,
         "unindexed_collateral_usd": unindexed_collateral_usd,
         "unindexed_debt_usd": unindexed_debt_usd,
+        "in_transit_assets_usd": in_transit_assets_usd,
     }
 
 
@@ -3075,6 +3336,8 @@ def print_report(
                 f"  {row['base']:<4} | {row['chain']:<10} | {row['symbol']:<8} | "
                 f"{row['protocol']:<14} | {row['qty']:>14.8f} | ${row['value_usd']:>11,.2f}"
             )
+        if any(r.get("position_type") == "in_transit" for r in shown_breakdown):
+            print("  * Токены в пути в каноническом L2 -> Ethereum мосту (ещё не заклеймлены на L1).")
 
     if debt_summary and debt_summary["total_debt_usd"] > ZERO:
         print("\n" + "-" * 72)
@@ -3084,6 +3347,8 @@ def print_report(
         debt = debt_summary["total_debt_usd"]
         nav = debt_summary["net_equity_usd"]
         print(f"  Активы брутто (Gross Assets):   ${gross:,.2f}")
+        if debt_summary.get("in_transit_assets_usd", ZERO) > ZERO:
+            print(f"  В т.ч. в пути (L2->L1 мост):    ${debt_summary['in_transit_assets_usd']:,.2f}")
         print(f"  Заемные стейблы (Total Debt):  -${debt:,.2f}")
         print(f"  Чистый капитал (Net Equity):    ${nav:,.2f}")
         print(f"  Общий LTV / Плечо:              {debt_summary['overall_ltv_pct']:.1f}% / {debt_summary['leverage']:.2f}x")
@@ -3311,6 +3576,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=120,
         help="Макс. окно в минутах для склейки кросс-чейн бриджа (по умолчанию: 120)",
     )
+    p.add_argument(
+        "--canonical-bridge-days",
+        type=int,
+        default=DEFAULT_CANONICAL_BRIDGE_MAX_DAYS,
+        help=(
+            f"Макс. срок в днях для учёта незавершённых выводов в каноническом L2->L1 мосту "
+            f"(по умолчанию: {DEFAULT_CANONICAL_BRIDGE_MAX_DAYS}; 0 — отключить)"
+        ),
+    )
     return p
 
 
@@ -3497,6 +3771,7 @@ def main() -> int:
         )
 
     parsed_txs = parse_raw_transactions(filtered_txs, symbol_map, contract_map)
+    canonical_bridge_days = max(0, int(args.canonical_bridge_days))
     states, ledger, gas_spent_native, discovered_lending_contracts = calculate_portfolio(
         txs=parsed_txs,
         user_wallets=wallet_set,
@@ -3504,6 +3779,15 @@ def main() -> int:
         include_gas=not args.no_gas,
         bridge_window_minutes=args.bridge_window,
         yield_at_market=args.yield_at_market,
+        ref_dt=ref_dt,
+        canonical_bridge_max_days=canonical_bridge_days,
+    )
+    pending_bridges = collect_pending_canonical_bridges(
+        txs=parsed_txs,
+        overrides=overrides,
+        bridge_window_minutes=args.bridge_window,
+        ref_dt=ref_dt,
+        canonical_bridge_max_days=canonical_bridge_days,
     )
 
     live_qty, spot_prices, live_breakdown = summarize_live_positions(
@@ -3543,6 +3827,7 @@ def main() -> int:
             filtered_positions,
             discovered_lending_contracts,
             spot_prices=spot_prices,
+            pending_bridges=pending_bridges,
         )
         if filtered_positions
         else None
@@ -3565,6 +3850,28 @@ def main() -> int:
                         "value_usd": val,
                     }
                 )
+
+    # Добавляем токены в пути (незавершённые канонические L2 -> Ethereum выводы) в общий баланс и таблицу позиций
+    for pb in pending_bridges:
+        base = pb.get("base_asset")
+        if not base:
+            continue
+        qty = pb["quantity"]
+        live_qty[base] = live_qty.get(base, ZERO) + qty
+        val = qty * spot_prices.get(base, ZERO)
+        if val <= ZERO:
+            val = pb.get("value_usd", ZERO)
+        live_breakdown.append(
+            {
+                "base": base,
+                "chain": pb["chain"],
+                "symbol": pb["symbol"],
+                "protocol": f"{pb['bridge_name']}*",
+                "position_type": "in_transit",
+                "qty": qty,
+                "value_usd": val,
+            }
+        )
 
     # Расчет результатов за 24ч / 7д / 30д / 1г (с кешированием исторических графиков цен)
     period_perf: dict[str, Any] | None = None

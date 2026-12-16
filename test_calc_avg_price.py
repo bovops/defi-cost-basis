@@ -12,6 +12,7 @@ from calc_avg_price import (
     calculate_period_performance,
     calculate_portfolio,
     chains_for_wallet,
+    collect_pending_canonical_bridges,
     discover_auto_symbols,
     is_solana_wallet,
     merge_raw_transactions,
@@ -1259,6 +1260,188 @@ class TestPortfolioCalculation(unittest.TestCase):
             client._get_json("https://api.zerion.io/v1/fungibles/sol/charts/day")
             self.assertEqual(len(sleeps), 4)
             self.assertGreaterEqual(sleeps[-1], 1.2)
+
+    def test_pending_canonical_l2_bridge_accounting_and_completion(self) -> None:
+        op_bridge = "0x4200000000000000000000000000000000000010"
+        arb_sys = "0x0000000000000000000000000000000000000064"
+        zero_addr = "0x0000000000000000000000000000000000000000"
+
+        # 1. Купили 10 ETH по $2,000 ($20,000), затем отправили 4 WETH с Celo через OP Stack L2StandardBridge
+        # и 1 ETH с Arbitrum через ArbSys — оба вывода ещё в пути (не заклеймлены на Ethereum).
+        ref_dt = datetime(2026, 12, 16, 14, 0, 0, tzinfo=timezone.utc)
+        raw_txs = [
+            make_tx(
+                tx_hash="0xbuy_eth",
+                chain="celo",
+                mined_at="2026-11-01T10:00:00Z",
+                operation_type="trade",
+                app_name="0x",
+                transfers=[
+                    make_transfer("out", "USDT", "20000", "20000", sender=WALLET, recipient=OTHER, chain="celo"),
+                    make_transfer("in", "WETH", "10.0", "20000", chain="celo"),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xcelo_l2_burn",
+                chain="celo",
+                mined_at="2026-12-16T11:50:00Z",
+                operation_type="burn",
+                sent_to=op_bridge,
+                transfers=[
+                    make_transfer("out", "WETH", "4.0", "5600", sender=WALLET, recipient=zero_addr, chain="celo"),
+                ],
+                fee_usd="0.05",
+            ),
+            make_tx(
+                tx_hash="0xarb_l2_eth_exit",
+                chain="arbitrum",
+                mined_at="2026-12-16T12:00:00Z",
+                operation_type="send",
+                sent_to=arb_sys,
+                transfers=[
+                    make_transfer("out", "ETH", "1.0", "1400", sender=WALLET, recipient=arb_sys, chain="arbitrum"),
+                ],
+                fee_usd="0.10",
+            ),
+            # Также незавершённый вывод 500 USDC через OP Stack мост
+            make_tx(
+                tx_hash="0xbase_usdc_exit",
+                chain="base",
+                mined_at="2026-12-16T12:10:00Z",
+                operation_type="burn",
+                sent_to=op_bridge,
+                transfers=[
+                    make_transfer("out", "USDC", "500", "500", sender=WALLET, recipient=zero_addr, chain="base"),
+                ],
+            ),
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        states, ledger, _, lending_contracts = calculate_portfolio(
+            txs=parsed,
+            user_wallets={WALLET},
+            overrides={},
+            include_gas=True,
+            ref_dt=ref_dt,
+        )
+        pending = collect_pending_canonical_bridges(parsed, overrides={}, ref_dt=ref_dt)
+
+        # Себестоимость и остаток 10 ETH сохранены (плюс $0.15 газа), действия — BRIDGE_PENDING (не SEND_OUT)
+        self.assertEqual(states["ETH"].quantity, Decimal("10.0"))
+        self.assertEqual(states["ETH"].total_cost_usd, Decimal("20000.15"))
+        actions = {r.tx_hash: r.action for r in ledger}
+        self.assertEqual(actions["0xcelo_l2_burn"], "BRIDGE_PENDING")
+        self.assertEqual(actions["0xarb_l2_eth_exit"], "BRIDGE_PENDING")
+        self.assertEqual(len(pending), 3)
+
+        # Проверяем NAV и live_qty: на кошельках Zerion видит только оставшиеся 5 ETH по $1,500 ($7,500) + долг $2,000
+        raw_positions = [
+            {
+                "attributes": {
+                    "position_type": "wallet",
+                    "protocol": None,
+                    "price": 1500,
+                    "value": 7500,
+                    "quantity": {"numeric": "5.0"},
+                    "fungible_info": {"symbol": "WETH", "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": "celo"}}},
+            },
+            {
+                "attributes": {
+                    "position_type": "loan",
+                    "protocol": "Aave V3",
+                    "price": 1,
+                    "value": 2000,
+                    "quantity": {"numeric": "2000"},
+                    "fungible_info": {"symbol": "USDC", "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": "arbitrum"}}},
+            },
+        ]
+        spot = {"ETH": Decimal("1500")}
+        debt_summary = summarize_debt_and_leverage(
+            parsed, raw_positions, lending_contracts, spot_prices=spot, pending_bridges=pending
+        )
+        # Gross = $7,500 (on-chain) + 5 ETH * $1,500 ($7,500) + $500 USDC = $15,500; NAV = $15,500 - $2,000 = $13,500
+        self.assertEqual(debt_summary["in_transit_assets_usd"], Decimal("8000"))
+        self.assertEqual(debt_summary["gross_assets_usd"], Decimal("15500"))
+        self.assertEqual(debt_summary["net_equity_usd"], Decimal("13500"))
+
+        # Проверяем динамику за 24ч: цена ETH выросла с $1,400 до $1,500 -> PnL на ВСЕ 10 ETH = +$1,000, свои вводы = $0!
+        live_qty = {"ETH": Decimal("10.0")}  # 5 on-chain + 5 pending
+        price_charts = {
+            "ETH": {
+                "points": [
+                    [int((ref_dt - timedelta(days=1)).timestamp()), 1400.0],
+                    [int(ref_dt.timestamp()), 1500.0],
+                ]
+            }
+        }
+        perf = calculate_period_performance(
+            selected_bases=["ETH"],
+            ledger=ledger,
+            txs=parsed,
+            live_qty=live_qty,
+            spot_prices=spot,
+            debt_summary=debt_summary,
+            discovered_lending_contracts=lending_contracts,
+            price_charts=price_charts,
+            ref_dt=ref_dt,
+        )
+        row_24h = {r["label"]: r for r in perf["portfolio_rows"]}["24ч"]
+        self.assertEqual(row_24h["net_own_flow"], Decimal("0"))
+        self.assertEqual(row_24h["pnl_usd"], Decimal("1000"))
+
+        # 2. Через 12 дней (> 8д, но <= 30д) все три вывода заклеймлены на Ethereum -> автоматически закрываются без дублей
+        ref_after_claim = datetime(2026, 12, 28, 15, 0, 0, tzinfo=timezone.utc)
+        raw_txs_claimed = raw_txs + [
+            make_tx(
+                tx_hash="0xeth_claim_celo",
+                chain="ethereum",
+                mined_at="2026-12-28T12:00:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "WETH", "4.0", "6000", chain="ethereum")],
+            ),
+            make_tx(
+                tx_hash="0xeth_claim_arb",
+                chain="ethereum",
+                mined_at="2026-12-28T12:05:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "ETH", "1.0", "1500", chain="ethereum")],
+            ),
+            make_tx(
+                tx_hash="0xeth_claim_usdc",
+                chain="ethereum",
+                mined_at="2026-12-28T12:10:00Z",
+                operation_type="receive",
+                transfers=[make_transfer("in", "USDC", "500", "500", chain="ethereum")],
+            ),
+        ]
+        parsed_claimed = parse_raw_transactions(raw_txs_claimed, DEFAULT_ASSET_GROUPS, {})
+        states_c, ledger_c, _, _ = calculate_portfolio(
+            txs=parsed_claimed, user_wallets={WALLET}, overrides={}, include_gas=True, ref_dt=ref_after_claim
+        )
+        pending_c = collect_pending_canonical_bridges(parsed_claimed, overrides={}, ref_dt=ref_after_claim)
+        self.assertEqual(pending_c, [])
+        self.assertEqual(states_c["ETH"].quantity, Decimal("10.0"))
+        self.assertEqual(states_c["ETH"].total_cost_usd, Decimal("20000.15"))
+        actions_c = {r.tx_hash: r.action for r in ledger_c}
+        self.assertEqual(actions_c["0xeth_claim_celo"], "BRIDGE")
+        self.assertEqual(actions_c["0xeth_claim_arb"], "BRIDGE")
+        self.assertNotIn("0xcelo_l2_burn", actions_c)
+
+        # 3. Просроченный (> 30д) неклеймленный вывод перестаёт считаться pending и трактуется как SEND_OUT
+        ref_expired = datetime(2027, 2, 1, 12, 0, 0, tzinfo=timezone.utc)
+        states_exp, ledger_exp, _, _ = calculate_portfolio(
+            txs=parsed, user_wallets={WALLET}, overrides={}, include_gas=True, ref_dt=ref_expired
+        )
+        pending_exp = collect_pending_canonical_bridges(parsed, overrides={}, ref_dt=ref_expired)
+        self.assertEqual(pending_exp, [])
+        self.assertEqual(states_exp["ETH"].quantity, Decimal("5.0"))
+        actions_exp = {r.tx_hash: r.action for r in ledger_exp}
+        self.assertEqual(actions_exp["0xcelo_l2_burn"], "SEND_OUT")
+        self.assertEqual(actions_exp["0xarb_l2_eth_exit"], "SEND_OUT")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,12 @@
 {
+  "target_weights_pct": {
+    "BTC": 40,
+    "ETH": 30,
+    "SOL": 5,
+    "GOLD": 10,
+    "JLP": 5,
+    "STABLECOINS": 10
+  },
   "extra_symbols": {
     "TBTC": "BTC",
     "BTCB": "BTC"

@@ -2,8 +2,10 @@
 """Тесты для calc_avg_price.py на реалистичных сценариях Zerion API v1."""
 
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from io import StringIO
 
 from calc_avg_price import (
     DEFAULT_ASSET_GROUPS,
@@ -18,6 +20,8 @@ from calc_avg_price import (
     merge_raw_transactions,
     normalize_id,
     parse_raw_transactions,
+    parse_target_weights,
+    print_allocation,
     select_top_assets,
     summarize_debt_and_leverage,
     summarize_live_positions,
@@ -100,6 +104,66 @@ def make_transfer(
     if price_usd is not None:
         tr["price"] = price_usd
     return tr
+
+
+class TestAllocation(unittest.TestCase):
+    def test_target_weights(self) -> None:
+        self.assertEqual(parse_target_weights({}, DEFAULT_ASSET_GROUPS), {})
+        targets = parse_target_weights(
+            {"target_weights_pct": {"cbBTC": 75, "xaut": 12.5, "USDT": 12.5}},
+            DEFAULT_ASSET_GROUPS,
+        )
+        self.assertEqual(targets, {"BTC": Decimal(75), "GOLD": Decimal("12.5"), "STABLECOINS": Decimal("12.5")})
+        for invalid in (
+            [], {"BTC": 99}, {"ETH": -1, "SOL": 101}, {"BTC": "NaN"},
+            {"BTC": True}, {"BTC": 60, "WBTC": 40}, {"USDC": 50, "STABLECOINS": 50},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_target_weights({"target_weights_pct": invalid}, DEFAULT_ASSET_GROUPS)
+
+    def test_gross_weights_and_wallet_reserve(self) -> None:
+        def position(symbol, value, kind="wallet", address=""):
+            return {
+                "attributes": {
+                    "position_type": kind, "value": value,
+                    "fungible_info": {"symbol": symbol, "implementations": [
+                        {"chain_id": "base", "address": address},
+                    ]},
+                },
+                "relationships": {"chain": {"data": {"id": "base"}}},
+            }
+
+        positions = [
+            position("WBTC", 500, "deposit"), position("cbBTC", 100),
+            position("custom", 100, address=OTHER), position("PAXG", 50),
+            position("USDT0", 40), position("USDC", 50), position("USDbC", 10),
+            position("USDC", 150, "deposit"), position("USDC", 400, "loan"),
+        ]
+        summary = summarize_debt_and_leverage([], positions, set(), contract_map={OTHER: "BTC"})
+        self.assertEqual(summary["gross_assets_usd"], Decimal(1000))
+        self.assertEqual(summary["net_equity_usd"], Decimal(600))
+        values = summary["asset_values_usd"]
+        self.assertEqual(values, {"BTC": 700, "GOLD": 50, "STABLECOINS": 100, "USDC": 150})
+
+        # Цели остаются видимы даже при пустом списке после --top / --min-usd.
+        targets = {"BTC": Decimal(60), "ETH": Decimal(25), "STABLECOINS": Decimal(15)}
+        out = StringIO()
+        with redirect_stdout(out):
+            print_allocation(values, summary["gross_assets_usd"], [], targets)
+        report = " ".join(out.getvalue().split())
+        self.assertIn("BTC 700.00 70.00% 60.00% +10.00 +100.00", report)
+        self.assertIn("ETH 0.00 0.00% 25.00% -25.00 -250.00", report)
+        self.assertIn("STABLECOINS 100.00 10.00% 15.00% -5.00 -50.00", report)
+        self.assertIn("Прочее 200.00 20.00%", report)
+
+    def test_without_targets_and_empty_portfolio(self) -> None:
+        out = StringIO()
+        with redirect_stdout(out):
+            print_allocation({"SOL": Decimal(100)}, Decimal(100), ["SOL"], {})
+            print_allocation({}, Decimal(0), [], {"ETH": Decimal(100)})
+        self.assertIn("SOL 100.00 100.00%", " ".join(out.getvalue().split()))
+        self.assertNotIn("Цель", out.getvalue())
+        self.assertIn("Нет активов", out.getvalue())
 
 
 class TestPortfolioCalculation(unittest.TestCase):
@@ -897,6 +961,7 @@ class TestPortfolioCalculation(unittest.TestCase):
         self.assertEqual(unindexed[0]["debt_principal"]["USDC"], Decimal("500"))
         # Залог (200 * $4 = $800) и долг ($500) включены в общие итоги портфеля (LTV = 62.5%)
         self.assertEqual(debt["gross_assets_usd"], Decimal("800"))
+        self.assertEqual(debt["asset_values_usd"], {"JLP": Decimal("800")})
         self.assertEqual(debt["total_debt_usd"], Decimal("500"))
         self.assertEqual(debt["net_equity_usd"], Decimal("300"))
         self.assertEqual(debt["active_debt_markets"][0]["protocol"], "Jupiter Lend*")
@@ -1366,6 +1431,7 @@ class TestPortfolioCalculation(unittest.TestCase):
         # Gross = $7,500 (on-chain) + 5 ETH * $1,500 ($7,500) + $500 USDC = $15,500; NAV = $15,500 - $2,000 = $13,500
         self.assertEqual(debt_summary["in_transit_assets_usd"], Decimal("8000"))
         self.assertEqual(debt_summary["gross_assets_usd"], Decimal("15500"))
+        self.assertEqual(debt_summary["asset_values_usd"], {"ETH": Decimal("15000"), "USDC": Decimal("500")})
         self.assertEqual(debt_summary["net_equity_usd"], Decimal("13500"))
 
         # Проверяем динамику за 24ч: цена ETH выросла с $1,400 до $1,500 -> PnL на ВСЕ 10 ETH = +$1,000, свои вводы = $0!

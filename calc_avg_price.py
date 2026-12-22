@@ -2463,18 +2463,41 @@ def collect_fallback_prices_and_fungible_ids(
     return last_prices, fungible_ids
 
 
+def position_base_asset(
+    finfo: dict[str, Any], chain: str, symbol_map: dict[str, str], contract_map: dict[str, str],
+) -> str | None:
+    symbol = (finfo.get("symbol") or "").strip()
+    address = next(
+        (str(impl["address"]) for impl in finfo.get("implementations") or []
+         if (impl.get("chain_id") or "").lower() == chain and impl.get("address")),
+        "",
+    )
+    return resolve_base_asset(symbol, address, symbol_map, contract_map)
+
+
 def summarize_debt_and_leverage(
     txs: list[ParsedTx],
     raw_positions: list[dict[str, Any]],
     discovered_lending_contracts: set[str],
     spot_prices: dict[str, Decimal] | None = None,
     pending_bridges: list[dict[str, Any]] | None = None,
+    symbol_map: dict[str, str] | None = None,
+    contract_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Считает сводку по долгу в стейблкоинах, LTV по рынкам (сеть + протокол),
     чистый капитал (NAV), плечо и оценку набежавших процентов по займам.
     """
-    gross_assets_usd = ZERO
+    # Распределяем те же суммы, что входят в Gross Assets, без переоценки обёрток.
+    asset_values_usd: dict[str, Decimal] = {}
+    if symbol_map is None:
+        symbol_map = DEFAULT_ASSET_GROUPS
+    if contract_map is None:
+        contract_map = {}
+
+    def add_asset(base: str, value: Decimal) -> None:
+        asset_values_usd[base] = asset_values_usd.get(base, ZERO) + value
+
     total_debt_usd = ZERO
     markets: dict[tuple[str, str], dict[str, Any]] = {}
     live_debt_by_token: dict[tuple[str, str, str], Decimal] = {}
@@ -2508,7 +2531,11 @@ def summarize_debt_and_leverage(
                 dk = (chain, protocol.lower(), symbol)
                 live_debt_by_token[dk] = live_debt_by_token.get(dk, ZERO) + qty
         else:
-            gross_assets_usd += value
+            if pos_type == "wallet" and _canonical_stable_family(symbol) in {"USDT", "USDC"}:
+                add_asset("STABLECOINS", value)
+            else:
+                base = position_base_asset(finfo, chain, symbol_map, contract_map)
+                add_asset(base or symbol, value)
             if protocol.lower() != "wallet" and pos_type in {"deposit", "staked", "locked"}:
                 m = markets.setdefault(
                     (chain, protocol.lower()),
@@ -2644,7 +2671,11 @@ def summarize_debt_and_leverage(
         col = {k: v for k, v in rec["collateral"].items() if v > Decimal("0.001")}
         debt = {k: v for k, v in rec["debt_principal"].items() if v > Decimal("1")}
         if col or debt:
-            col_usd = sum((v * prices_lookup.get(k, ZERO) for k, v in col.items()), ZERO)
+            col_usd = ZERO
+            for base, qty in col.items():
+                value = qty * prices_lookup.get(base, ZERO)
+                add_asset(base, value)
+                col_usd += value
             debt_usd = sum(debt.values(), ZERO)
             unindexed_collateral_usd += col_usd
             unindexed_debt_usd += debt_usd
@@ -2663,7 +2694,6 @@ def summarize_debt_and_leverage(
     estimated_unindexed_markets.sort(key=lambda x: (x["chain"], x["protocol"]))
 
     # Включаем неиндексируемые DeFi-лендинги (например, Solana Jupiter Lend) в общие итоги портфеля и таблицу рынков
-    gross_assets_usd += unindexed_collateral_usd
     total_debt_usd += unindexed_debt_usd
 
     # Включаем активы, находящиеся в пути в канонических L2 -> Ethereum мостах
@@ -2682,7 +2712,7 @@ def summarize_debt_and_leverage(
             if pb_val <= ZERO:
                 pb_val = pb_qty
         in_transit_assets_usd += pb_val
-    gross_assets_usd += in_transit_assets_usd
+        add_asset(pb_base or (pb.get("symbol") or "").upper(), pb_val)
 
     for m in estimated_unindexed_markets:
         if m["debt_usd"] > ZERO:
@@ -2700,12 +2730,14 @@ def summarize_debt_and_leverage(
             )
     active_debt_markets.sort(key=lambda x: -x["ltv_pct"])
 
+    gross_assets_usd = sum(asset_values_usd.values(), ZERO)
     net_equity_usd = gross_assets_usd - total_debt_usd
     overall_ltv_pct = (total_debt_usd / gross_assets_usd * Decimal("100")) if gross_assets_usd > ZERO else ZERO
     leverage = (gross_assets_usd / net_equity_usd) if net_equity_usd > ZERO else ZERO
 
     return {
         "gross_assets_usd": gross_assets_usd,
+        "asset_values_usd": asset_values_usd,
         "total_debt_usd": total_debt_usd,
         "net_equity_usd": net_equity_usd,
         "overall_ltv_pct": overall_ltv_pct,
@@ -2736,13 +2768,7 @@ def summarize_live_positions(
         pos_type = (attrs.get("position_type") or "wallet").lower()
         protocol = str(attrs.get("protocol") or "wallet")
 
-        contract_address = ""
-        for impl in finfo.get("implementations") or []:
-            if (impl.get("chain_id") or "").lower() == chain and impl.get("address"):
-                contract_address = normalize_id(str(impl["address"]))
-                break
-
-        base = resolve_base_asset(symbol, contract_address, symbol_map, contract_map)
+        base = position_base_asset(finfo, chain, symbol_map, contract_map)
         if not base:
             continue
 
@@ -3243,6 +3269,67 @@ def select_top_assets(
     return [x[2] for x in scored], sorted(set(hidden))
 
 
+def parse_target_weights(overrides: dict[str, Any], symbol_map: dict[str, str]) -> dict[str, Decimal]:
+    """Цели в процентах. Порядок ключей задаёт порядок строк в отчёте."""
+    raw = overrides.get("target_weights_pct", {})
+    if not isinstance(raw, dict):
+        raise ValueError("target_weights_pct должен быть объектом с долями в процентах")
+    targets: dict[str, Decimal] = {}
+    for key, value in raw.items():
+        symbol = key.strip().upper()
+        base = symbol_map.get(symbol, symbol)
+        if _canonical_stable_family(symbol) in {"USDT", "USDC"}:
+            base = "STABLECOINS"
+        if not base or base in targets:
+            raise ValueError(f"target_weights_pct: пустая или повторная группа {key!r} ({base})")
+        pct = to_decimal(value, Decimal("NaN"))
+        if not pct.is_finite() or not ZERO <= pct <= 100:
+            raise ValueError(f"target_weights_pct: доля {key} должна быть числом от 0 до 100")
+        targets[base] = pct
+    total = sum(targets.values(), ZERO)
+    if targets and total != 100:
+        raise ValueError(f"target_weights_pct: сумма должна быть 100%, получено {total}%")
+    return targets
+
+
+def print_allocation(
+    values: dict[str, Decimal], gross: Decimal, selected: list[str], targets: dict[str, Decimal],
+) -> None:
+    print("\n" + "=" * 72)
+    print("ДОЛИ В ПОРТФЕЛЕ (рыночная стоимость до вычета долга)")
+    if gross <= ZERO:
+        print("  Нет активов с положительной суммарной стоимостью.")
+        return
+
+    bases = list(targets)
+    for base in [*selected, "STABLECOINS"]:
+        if base not in bases and values.get(base, ZERO) > ZERO:
+            bases.append(base)
+    rows = [(base, values.get(base, ZERO)) for base in bases]
+    other = sum((value for base, value in values.items() if base not in bases), ZERO)
+    if other > ZERO:
+        rows.append(("Прочее", other))
+
+    header = f"  {'Актив':<12} {'Стоимость, $':>13} {'Доля':>9}"
+    if targets:
+        header += f" {'Цель':>8} {'Δ п.п.':>8} {'Δ $':>12}"
+    print(header)
+    for base, value in rows:
+        pct = value * 100 / gross
+        share = "<0.01%" if ZERO < pct < Decimal("0.005") else f"{pct:.2f}%"
+        line = f"  {base:<12} {value:>13,.2f} {share:>9}"
+        if base in targets:
+            target = targets[base]
+            diff = value - gross * target / 100
+            line += f" {target:>7.2f}% {pct - target:>+8.2f} {diff:>+12,.2f}"
+        print(line)
+    print(f"  {'Итого':<12} {gross:>13,.2f} {'100.00%':>9}")
+    if targets:
+        print("  Δ = факт − цель при текущей стоимости портфеля.")
+    if "STABLECOINS" in bases:
+        print("  STABLECOINS — свободные USDT и USDC на кошельках.")
+
+
 def print_report(
     states: dict[str, AssetState],
     ledger: list[LedgerRow],
@@ -3255,6 +3342,7 @@ def print_report(
     top_n: int = 10,
     min_usd: Decimal = Decimal("100"),
     period_perf: dict[str, Any] | None = None,
+    target_weights: dict[str, Decimal] | None = None,
 ) -> None:
     ordered_bases, hidden_bases = select_top_assets(
         states=states,
@@ -3263,6 +3351,12 @@ def print_report(
         top_n=top_n,
         min_usd=min_usd,
     )
+
+    if debt_summary and "asset_values_usd" in debt_summary:
+        print_allocation(
+            debt_summary["asset_values_usd"], debt_summary["gross_assets_usd"],
+            ordered_bases, target_weights or {},
+        )
 
     filter_parts = []
     if top_n > 0:
@@ -3315,7 +3409,7 @@ def print_report(
                     else "Текущая цена (spot):   "
                 )
                 print(f"  {price_label} ${spot:,.2f}")
-                print(f"  Текущая стоимость:      ${current_val:,.2f}")
+                print(f"  Стоимость по spot:      ${current_val:,.2f}")
                 print(f"  Нереализованный PnL:    ${unrealized:+,.2f} ({pnl_pct:+.2f}%)")
 
     if hidden_bases:
@@ -3516,7 +3610,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--overrides",
         default="overrides.json",
-        help="JSON-файл с ручными ценами для стартовых выводов с биржи и доп. обертками (по умолчанию: overrides.json)",
+        help="JSON-файл с ручными ценами, обёртками и целевыми долями (по умолчанию: overrides.json)",
     )
     p.add_argument(
         "--csv-out",
@@ -3608,11 +3702,23 @@ def main() -> int:
     overrides: dict[str, Any] = {}
     overrides_path = Path(args.overrides)
     if overrides_path.exists():
-        overrides = json.loads(overrides_path.read_text(encoding="utf-8"))
+        try:
+            overrides = json.loads(overrides_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"Ошибка чтения {overrides_path}: {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(overrides, dict):
+            print(f"Ошибка: {overrides_path} должен содержать JSON-объект.", file=sys.stderr)
+            return 1
 
     symbol_map = dict(DEFAULT_ASSET_GROUPS)
     for sym, base in (overrides.get("extra_symbols") or {}).items():
         symbol_map[sym.upper()] = base.upper()
+    try:
+        target_weights = parse_target_weights(overrides, symbol_map)
+    except ValueError as exc:
+        print(f"Ошибка в {overrides_path}: {exc}", file=sys.stderr)
+        return 1
     contract_map = {
         normalize_id(addr): base.upper()
         for addr, base in (overrides.get("contract_addresses") or {}).items()
@@ -3828,6 +3934,8 @@ def main() -> int:
             discovered_lending_contracts,
             spot_prices=spot_prices,
             pending_bridges=pending_bridges,
+            symbol_map=symbol_map,
+            contract_map=contract_map,
         )
         if filtered_positions
         else None
@@ -3935,6 +4043,7 @@ def main() -> int:
         top_n=args.top,
         min_usd=min_usd,
         period_perf=period_perf,
+        target_weights=target_weights,
     )
     return 0
 

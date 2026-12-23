@@ -22,6 +22,7 @@ from calc_avg_price import (
     parse_raw_transactions,
     parse_target_weights,
     print_allocation,
+    print_report,
     select_top_assets,
     summarize_debt_and_leverage,
     summarize_live_positions,
@@ -166,6 +167,72 @@ class TestAllocation(unittest.TestCase):
         self.assertIn("Нет активов", out.getvalue())
 
 
+class TestReportPnl(unittest.TestCase):
+    def test_partial_sale_and_actual_balance(self) -> None:
+        eth = AssetState(
+            asset="ETH", quantity=Decimal(3), total_cost_usd=Decimal(300),
+            total_sold_qty=Decimal(1), total_sold_usd=Decimal(130), realized_pnl_usd=Decimal(30),
+        )
+        out = StringIO()
+        with redirect_stdout(out):
+            print_report({"ETH": eth}, [], {}, {"ETH": Decimal(2)}, {"ETH": Decimal(80)})
+        # Из вложенных $400 вернулось $130. Фактический остаток стоит $160.
+        self.assertIn("Чистые вложения:        $270.00", out.getvalue())
+        self.assertIn(
+            "  Реализованный PnL:      $+30.00\n"
+            "  Нереализованный PnL:    $-40.00 (-20.00%)\n"
+            "  Поправка на баланс:     $-100.00\n"
+            "  Общий PnL:              $-110.00 (-40.74%)",
+            out.getvalue(),
+        )
+
+    def test_repurchase_after_loss_and_extra_balance(self) -> None:
+        # Купили за $1000, продали за $600 и снова купили за $600.
+        btc = AssetState(
+            asset="BTC", quantity=Decimal(1), total_cost_usd=Decimal(600),
+            total_bought_qty=Decimal(2), total_bought_usd=Decimal(1600),
+            total_sold_qty=Decimal(1), total_sold_usd=Decimal(600), realized_pnl_usd=Decimal(-400),
+        )
+        out = StringIO()
+        with redirect_stdout(out):
+            print_report({"BTC": btc}, [], {}, {"BTC": Decimal("1.1")}, {"BTC": Decimal(500)})
+        self.assertIn("Чистые вложения:        $1,000.00", out.getvalue())
+        self.assertIn("Поправка на баланс:     $+60.00", out.getvalue())
+        self.assertIn("Общий PnL:              $-450.00 (-45.00%)", out.getvalue())
+
+    def test_nonpositive_net_investment_omits_percentage(self) -> None:
+        for profit in (100, 150):
+            with self.subTest(profit=profit):
+                eth = AssetState(
+                    asset="ETH", quantity=Decimal(1), total_cost_usd=Decimal(100),
+                    total_sold_qty=Decimal(1), total_sold_usd=Decimal(100 + profit),
+                    realized_pnl_usd=Decimal(profit),
+                )
+                out = StringIO()
+                with redirect_stdout(out):
+                    print_report({"ETH": eth}, [], {}, {"ETH": Decimal(1)}, {"ETH": Decimal(125)})
+                self.assertIn(f"  Общий PnL:              $+{profit + 25}.00", out.getvalue().splitlines())
+
+    def test_without_sales(self) -> None:
+        eth = AssetState(asset="ETH", quantity=Decimal(1), total_cost_usd=Decimal(100))
+        out = StringIO()
+        with redirect_stdout(out):
+            print_report({"ETH": eth}, [], {}, {"ETH": Decimal(1)}, {"ETH": Decimal(125)})
+        self.assertNotIn("Реализованный PnL:", out.getvalue())
+        self.assertIn("Общий PnL:              $+25.00 (+25.00%)", out.getvalue())
+
+    def test_realized_pnl_without_live_data(self) -> None:
+        eth = AssetState(
+            asset="ETH", quantity=Decimal(1), total_cost_usd=Decimal(100),
+            total_sold_qty=Decimal(1), total_sold_usd=Decimal(90), realized_pnl_usd=Decimal(-10),
+        )
+        out = StringIO()
+        with redirect_stdout(out):
+            print_report({"ETH": eth}, [], {})
+        self.assertIn("Реализованный PnL:      $-10.00", out.getvalue())
+        self.assertNotIn("Общий PnL:", out.getvalue())
+
+
 class TestPortfolioCalculation(unittest.TestCase):
     def test_full_multichain_wrapped_portfolio(self) -> None:
         raw_txs = [
@@ -291,6 +358,7 @@ class TestPortfolioCalculation(unittest.TestCase):
         btc = states["BTC"]
         self.assertEqual(btc.quantity, Decimal("1.597"))
         self.assertEqual(btc.total_cost_usd, Decimal("108013"))
+        self.assertEqual(btc.net_invested_usd, Decimal("108013"))
         self.assertAlmostEqual(float(btc.avg_price), 108013 / 1.597, places=2)
 
         eth = states["ETH"]
@@ -298,6 +366,7 @@ class TestPortfolioCalculation(unittest.TestCase):
         self.assertEqual(eth.total_cost_usd, Decimal("24000"))
         self.assertEqual(eth.avg_price, Decimal("3000"))
         self.assertEqual(eth.realized_pnl_usd, Decimal("2000"))
+        self.assertEqual(eth.net_invested_usd, Decimal("22000"))
         self.assertEqual(gas_native["ETH"], Decimal("0.0035"))
 
         actions = {r.tx_hash: r.action for r in ledger}

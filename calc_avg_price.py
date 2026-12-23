@@ -313,6 +313,12 @@ class AssetState:
             return ZERO
         return self.total_cost_usd / self.quantity
 
+    @property
+    def net_invested_usd(self) -> Decimal:
+        # Себестоимость остатка уже учитывает газ на мостах и внешние выводы.
+        # Вычитая прибыль, заменяем списанную себестоимость продаж их чистой выручкой.
+        return self.total_cost_usd - self.realized_pnl_usd
+
 
 @dataclass
 class LedgerRow:
@@ -3384,7 +3390,6 @@ def print_report(
             print(f"  В т.ч. доход с LP:      +{st.total_yield_qty:.8f} {base}")
         if st.total_sold_qty > ZERO:
             print(f"  Всего продано:          {st.total_sold_qty:.8f} {base} на ${st.total_sold_usd:,.2f}")
-            print(f"  Реализованный PnL:      ${st.realized_pnl_usd:+,.2f}")
         if st.bridge_and_wrap_slippage_qty != ZERO:
             print(f"  Потери на бриджах/wrap: {st.bridge_and_wrap_slippage_qty:+.8f} {base}")
         if st.total_gas_usd > ZERO:
@@ -3394,6 +3399,9 @@ def print_report(
             native_gas = gas_spent_native[base]
             print(f"  Потрачено {base} на газ:   -{native_gas:.8f} {base} (ожидаемый баланс ≈ {max(ZERO, st.quantity - native_gas):.8f} {base})")
 
+        invested = st.net_invested_usd
+        current_val = ZERO
+        cost_for_actual = ZERO
         if live_qty is not None and spot_prices is not None:
             actual = live_qty.get(base, ZERO)
             spot = spot_prices.get(base, ZERO)
@@ -3401,8 +3409,6 @@ def print_report(
             if spot > ZERO and st.avg_price > ZERO and actual > ZERO:
                 current_val = actual * spot
                 cost_for_actual = actual * st.avg_price
-                unrealized = current_val - cost_for_actual
-                pnl_pct = (spot / st.avg_price - Decimal("1")) * Decimal("100")
                 price_label = (
                     "Текущая цена (из посл. tx):"
                     if stale_price_bases and base in stale_price_bases
@@ -3410,7 +3416,20 @@ def print_report(
                 )
                 print(f"  {price_label} ${spot:,.2f}")
                 print(f"  Стоимость по spot:      ${current_val:,.2f}")
-                print(f"  Нереализованный PnL:    ${unrealized:+,.2f} ({pnl_pct:+.2f}%)")
+                print(f"  Чистые вложения:        ${invested:,.2f}")
+
+        if st.total_sold_qty > ZERO:
+            print(f"  Реализованный PnL:      ${st.realized_pnl_usd:+,.2f}")
+        if cost_for_actual > ZERO:
+            unrealized = current_val - cost_for_actual
+            pnl_pct = unrealized * 100 / cost_for_actual
+            print(f"  Нереализованный PnL:    ${unrealized:+,.2f} ({pnl_pct:+.2f}%)")
+            adjustment = cost_for_actual - st.total_cost_usd
+            if round(adjustment, 2) != ZERO:
+                print(f"  Поправка на баланс:     ${adjustment:+,.2f}")
+            total_pnl = current_val - invested
+            pct_label = f" ({total_pnl * 100 / invested:+.2f}%)" if invested > ZERO else ""
+            print(f"  Общий PnL:              ${total_pnl:+,.2f}{pct_label}")
 
     if hidden_bases:
         print(

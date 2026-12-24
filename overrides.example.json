@@ -7,6 +7,17 @@
     "JLP": 5,
     "STABLECOINS": 10
   },
+  "cgs": {
+    "target_ltv_pct": 50,
+    "min_hf": 1.3,
+    "target_hf": 1.5,
+    "gm_triggers_pct": [7, 15, 30],
+    "liquidation_thresholds": {
+      "arc:morpho": 0.86,
+      "solana:jupiter lend": 0.85,
+      "arbitrum:aave v3": 0.80
+    }
+  },
   "extra_symbols": {
     "TBTC": "BTC",
     "BTCB": "BTC"

@@ -19,11 +19,14 @@ from calc_avg_price import (
     is_solana_wallet,
     merge_raw_transactions,
     normalize_id,
+    parse_cgs_config,
     parse_raw_transactions,
     parse_target_weights,
     print_allocation,
+    print_cgs_summary,
     print_report,
     select_top_assets,
+    summarize_cgs,
     summarize_debt_and_leverage,
     summarize_live_positions,
     update_price_charts_cache,
@@ -1577,6 +1580,215 @@ class TestPortfolioCalculation(unittest.TestCase):
         actions_exp = {r.tx_hash: r.action for r in ledger_exp}
         self.assertEqual(actions_exp["0xcelo_l2_burn"], "SEND_OUT")
         self.assertEqual(actions_exp["0xarb_l2_eth_exit"], "SEND_OUT")
+
+    def test_parse_cgs_config(self) -> None:
+        default_cfg = parse_cgs_config({})
+        self.assertEqual(default_cfg["target_ltv_pct"], Decimal("50"))
+        self.assertEqual(default_cfg["min_hf"], Decimal("1.3"))
+        self.assertEqual(default_cfg["target_hf"], Decimal("1.5"))
+        self.assertEqual(default_cfg["gm_triggers_pct"], [Decimal("7"), Decimal("15"), Decimal("30")])
+        self.assertEqual(default_cfg["liquidation_thresholds"], {})
+
+        custom_cfg = parse_cgs_config(
+            {
+                "cgs": {
+                    "target_ltv_pct": 45,
+                    "min_hf": 1.35,
+                    "target_hf": 1.6,
+                    "gm_triggers_pct": [30, 7, 15],
+                    "liquidation_thresholds": {
+                        "arc:Morpho": 86,
+                        "arbitrum:Aave V3": 0.80,
+                    },
+                }
+            }
+        )
+        self.assertEqual(custom_cfg["target_ltv_pct"], Decimal("45"))
+        self.assertEqual(custom_cfg["gm_triggers_pct"], [Decimal("7"), Decimal("15"), Decimal("30")])
+        self.assertEqual(custom_cfg["liquidation_thresholds"]["arc:morpho"], Decimal("0.86"))
+        self.assertEqual(custom_cfg["liquidation_thresholds"]["arbitrum:aave v3"], Decimal("0.80"))
+
+        with self.assertRaises(ValueError):
+            parse_cgs_config({"cgs": {"min_hf": 1.6, "target_hf": 1.5}})
+        with self.assertRaises(ValueError):
+            parse_cgs_config({"cgs": {"target_ltv_pct": 100}})
+        with self.assertRaises(ValueError):
+            parse_cgs_config({"cgs": {"liquidation_thresholds": {"arc:morpho": 120}}})
+
+    def test_cgs_zones_hf_and_gm_fifo_layers(self) -> None:
+        gm_pool_addr = "0x70d95587d40a2caf56bd97485ab3eec10bee6336"
+        raw_txs = [
+            # 1. Первый GM-депозит: 1000 USDC -> 500 GM при ETH = $3000
+            make_tx(
+                tx_hash="0xgm_dep_1_send",
+                chain="arbitrum",
+                mined_at="2026-08-01T10:00:00Z",
+                operation_type="send",
+                transfers=[
+                    make_transfer("out", "USDC", "1000", "1000", chain="arbitrum", sender=WALLET, recipient=OTHER),
+                    make_transfer("out", "ETH", "0.0003", "0.90", chain="arbitrum", sender=WALLET, recipient=OTHER),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xgm_dep_1_recv",
+                chain="arbitrum",
+                mined_at="2026-08-01T10:00:03Z",
+                operation_type="receive",
+                transfers=[
+                    make_transfer("in", "GM", "500", None, address=gm_pool_addr, chain="arbitrum", verified=False),
+                    make_transfer("in", "ETH", "0.0001", "0.30", chain="arbitrum"),
+                ],
+            ),
+            # 2. Второй GM-депозит: 2000 USDC -> 1000 GM при ETH = $2500
+            make_tx(
+                tx_hash="0xgm_dep_2_send",
+                chain="arbitrum",
+                mined_at="2026-09-18T12:00:00Z",
+                operation_type="send",
+                transfers=[
+                    make_transfer("out", "USDC", "2000", "2000", chain="arbitrum", sender=WALLET, recipient=OTHER),
+                    make_transfer("out", "ETH", "0.0003", "0.75", chain="arbitrum", sender=WALLET, recipient=OTHER),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xgm_dep_2_recv",
+                chain="arbitrum",
+                mined_at="2026-09-18T12:00:02Z",
+                operation_type="receive",
+                transfers=[
+                    make_transfer("in", "GM", "1000", None, address=gm_pool_addr, chain="arbitrum", verified=False),
+                    make_transfer("in", "ETH", "0.0001", "0.25", chain="arbitrum"),
+                ],
+            ),
+            # 3. Частичный выкуп 800 GM: полностью закрывает слой 1 (500 GM) и 300 GM из слоя 2 -> остаётся 700 GM слоя 2
+            make_tx(
+                tx_hash="0xgm_red_send",
+                chain="arbitrum",
+                mined_at="2026-11-20T16:00:00Z",
+                operation_type="send",
+                transfers=[
+                    make_transfer("out", "GM", "800", None, address=gm_pool_addr, chain="arbitrum", sender=WALLET, recipient=OTHER, verified=False),
+                    make_transfer("out", "ETH", "0.0003", "0.50", chain="arbitrum", sender=WALLET, recipient=OTHER),
+                ],
+            ),
+            make_tx(
+                tx_hash="0xgm_red_recv",
+                chain="arbitrum",
+                mined_at="2026-11-20T16:00:04Z",
+                operation_type="receive",
+                transfers=[
+                    make_transfer("in", "WETH", "0.5", "800", chain="arbitrum"),
+                    make_transfer("in", "USDC", "800", "800", chain="arbitrum"),
+                    make_transfer("in", "ETH", "0.0001", "0.16", chain="arbitrum"),
+                ],
+            ),
+        ]
+        raw_txs[1]["attributes"]["sent_from"] = OTHER
+        raw_txs[3]["attributes"]["sent_from"] = OTHER
+        raw_txs[5]["attributes"]["sent_from"] = OTHER
+
+        def make_pos(chain: str, proto: str | None, ptype: str, sym: str, qty: str, val: str, price: str, pool_addr: str = "", name: str = "") -> dict:
+            return {
+                "attributes": {
+                    "position_type": ptype,
+                    "protocol": proto,
+                    "name": name or (proto or "Asset"),
+                    "pool_address": pool_addr or None,
+                    "price": float(price),
+                    "value": float(val),
+                    "quantity": {"numeric": qty},
+                    "fungible_info": {"symbol": sym, "implementations": []},
+                },
+                "relationships": {"chain": {"data": {"id": chain}}},
+            }
+
+        raw_positions = [
+            # Growth: Morpho Arc (LTV 70%, LT=86% -> HF=1.2286 < 1.3 -> CRIT)
+            make_pos("arc", "Morpho", "deposit", "cirBTC", "0.2", "10000", "50000"),
+            make_pos("arc", "Morpho", "loan", "USDC", "7000", "7000", "1"),
+            # Growth: Aave Ethereum (LTV 45%, WETH + XAUt -> OK)
+            make_pos("ethereum", "Aave V3", "deposit", "WETH", "4", "6000", "1500"),
+            make_pos("ethereum", "Aave V3", "deposit", "XAUt", "1", "4000", "4000"),
+            make_pos("ethereum", "Aave V3", "loan", "USDC", "4500", "4500", "1"),
+            # Yield GM: GMX V2 WETH/USDC ($1,200 total)
+            make_pos("arbitrum", "GMX V2", "deposit", "WETH", "0.4", "600", "1500", pool_addr=gm_pool_addr, name="GMX V2 WETH/USDC Pool"),
+            make_pos("arbitrum", "GMX V2", "deposit", "USDC", "600", "600", "1", pool_addr=gm_pool_addr, name="GMX V2 WETH/USDC Pool"),
+            # Yield CLMM: Uniswap V3 volatile pair ($1,000 total: обе половины в Yield LP)
+            make_pos("base", "Uniswap V3", "deposit", "WETH", "0.333333", "500", "1500", pool_addr="0xclmm1"),
+            make_pos("base", "Uniswap V3", "deposit", "USDC", "500", "500", "1", pool_addr="0xclmm1"),
+            # Stability: свободный USDC ($800) + стейбловый пул Curve ($1,200)
+            make_pos("arbitrum", None, "wallet", "USDC", "800", "800", "1"),
+            make_pos("ethereum", "Curve", "deposit", "USDT", "1200", "1200", "1", pool_addr="0xcurve_stable"),
+            # Кошелёк / Прочее: 0.2 ETH ($300)
+            make_pos("ethereum", None, "wallet", "ETH", "0.2", "300", "1500"),
+        ]
+
+        parsed = parse_raw_transactions(raw_txs, DEFAULT_ASSET_GROUPS, {})
+        spot = {"BTC": Decimal("50000"), "ETH": Decimal("1500"), "GOLD": Decimal("4000")}
+        debt_summary = summarize_debt_and_leverage(
+            parsed, raw_positions, set(), spot_prices=spot, symbol_map=DEFAULT_ASSET_GROUPS, contract_map={}
+        )
+        cgs_cfg = parse_cgs_config({})
+        cgs = summarize_cgs(
+            txs=parsed,
+            raw_positions=raw_positions,
+            debt_summary=debt_summary,
+            spot_prices=spot,
+            symbol_map=DEFAULT_ASSET_GROUPS,
+            contract_map={},
+            cgs_config=cgs_cfg,
+        )
+
+        # 1. Зоны суммируются строго в Gross Assets ($24,500)
+        z = cgs["zones"]
+        self.assertEqual(z["growth_usd"], Decimal("20000"))
+        self.assertEqual(z["yield_gm_usd"], Decimal("1200"))
+        self.assertEqual(z["yield_lp_usd"], Decimal("1000"))
+        self.assertEqual(z["stability_wallet_usd"], Decimal("800"))
+        self.assertEqual(z["stability_defi_usd"], Decimal("1200"))
+        self.assertEqual(z["wallet_other_usd"], Decimal("300"))
+        self.assertEqual(
+            z["growth_usd"] + z["yield_total_usd"] + z["stability_total_usd"] + z["wallet_other_usd"],
+            debt_summary["gross_assets_usd"],
+        )
+
+        # 2. Рынки отсортированы по HF: Morpho первый (CRIT), Aave Ethereum второй (OK)
+        self.assertEqual(len(cgs["market_risks"]), 2)
+        m_morpho, m_aave = cgs["market_risks"]
+        self.assertEqual(m_morpho["chain"], "arc")
+        self.assertEqual(m_morpho["status"], "CRIT")
+        # HF = 10000 * 0.86 / 7000 = 1.22857...; repay to HF 1.5 = 7000 - 8600/1.5 = 1266.67
+        self.assertAlmostEqual(float(m_morpho["est_hf"]), 8600 / 7000, places=4)
+        self.assertAlmostEqual(float(m_morpho["repay_to_target_hf"]), 7000 - 8600 / 1.5, places=2)
+        self.assertEqual(m_morpho["repay_to_target_ltv"], Decimal("2000"))
+        self.assertEqual(m_aave["status"], "OK")
+        self.assertEqual(m_aave["repay_to_target_hf"], Decimal("0"))
+        self.assertEqual(m_aave["repay_to_target_ltv"], Decimal("0"))
+
+        # 3. GM FIFO: остался только слой 2 (700 GM из 1000 GM, вход $1400, ETH $2500 -> $1500 = -40%, все 3 триггера сработали)
+        self.assertEqual(len(cgs["gm_pools"]), 1)
+        pool = cgs["gm_pools"][0]
+        self.assertEqual(pool["total_gm_qty"], Decimal("700"))
+        self.assertEqual(pool["underlying_base"], "ETH")
+        self.assertEqual(len(pool["layers"]), 1)
+        layer = pool["layers"][0]
+        self.assertEqual(layer["opened_at"], "2026-09-18")
+        self.assertEqual(layer["gm_qty_rem"], Decimal("700"))
+        self.assertEqual(layer["cost_usd_rem"], Decimal("1400"))
+        self.assertEqual(layer["entry_price"], Decimal("2500"))
+        self.assertEqual(layer["price_change_pct"], Decimal("-40"))
+        self.assertTrue(all(t["hit"] for t in layer["triggers"]))
+
+        # 4. Проверяем рендер в stdout
+        buf = StringIO()
+        with redirect_stdout(buf):
+            print_cgs_summary(cgs)
+        out = buf.getvalue()
+        self.assertIn("АНАЛИТИКА CAPITAL GROWTH SYSTEM (CGS)", out)
+        self.assertIn("arc / Morpho", out)
+        self.assertIn("!! HF<1.3", out)
+        self.assertIn("GMX V2 WETH/USDC Pool", out)
+        self.assertIn("слой 2026-09-18: 700.00 GM", out)
 
 
 if __name__ == "__main__":

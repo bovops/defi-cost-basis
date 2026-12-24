@@ -2527,6 +2527,7 @@ def summarize_debt_and_leverage(
                     "chain": chain,
                     "protocol": protocol,
                     "collateral_usd": ZERO,
+                    "collateral_breakdown": {},
                     "debt_usd": ZERO,
                     "debt_tokens": {},
                 },
@@ -2537,10 +2538,10 @@ def summarize_debt_and_leverage(
                 dk = (chain, protocol.lower(), symbol)
                 live_debt_by_token[dk] = live_debt_by_token.get(dk, ZERO) + qty
         else:
+            base = position_base_asset(finfo, chain, symbol_map, contract_map)
             if pos_type == "wallet" and _canonical_stable_family(symbol) in {"USDT", "USDC"}:
                 add_asset("STABLECOINS", value)
             else:
-                base = position_base_asset(finfo, chain, symbol_map, contract_map)
                 add_asset(base or symbol, value)
             if protocol.lower() != "wallet" and pos_type in {"deposit", "staked", "locked"}:
                 m = markets.setdefault(
@@ -2549,11 +2550,14 @@ def summarize_debt_and_leverage(
                         "chain": chain,
                         "protocol": protocol,
                         "collateral_usd": ZERO,
+                        "collateral_breakdown": {},
                         "debt_usd": ZERO,
                         "debt_tokens": {},
                     },
                 )
                 m["collateral_usd"] += value
+                col_key = base or symbol
+                m["collateral_breakdown"][col_key] = m["collateral_breakdown"].get(col_key, ZERO) + value
 
     # Считаем историю займов и погашений стейблкоинов для оценки процентов
     principal_flows: dict[tuple[str, str, str], dict[str, Decimal]] = {}
@@ -2661,6 +2665,7 @@ def summarize_debt_and_leverage(
                 "chain": chain,
                 "protocol": m["protocol"],
                 "collateral_usd": col,
+                "collateral_breakdown": dict(m["collateral_breakdown"]),
                 "debt_usd": debt,
                 "ltv_pct": ltv_pct,
                 "debt_tokens": m["debt_tokens"],
@@ -2678,10 +2683,12 @@ def summarize_debt_and_leverage(
         debt = {k: v for k, v in rec["debt_principal"].items() if v > Decimal("1")}
         if col or debt:
             col_usd = ZERO
+            col_breakdown: dict[str, Decimal] = {}
             for base, qty in col.items():
                 value = qty * prices_lookup.get(base, ZERO)
                 add_asset(base, value)
                 col_usd += value
+                col_breakdown[base] = col_breakdown.get(base, ZERO) + value
             debt_usd = sum(debt.values(), ZERO)
             unindexed_collateral_usd += col_usd
             unindexed_debt_usd += debt_usd
@@ -2692,6 +2699,7 @@ def summarize_debt_and_leverage(
                     "protocol": rec["protocol"],
                     "collateral": col,
                     "collateral_usd": col_usd,
+                    "collateral_breakdown": col_breakdown,
                     "debt_principal": debt,
                     "debt_usd": debt_usd,
                     "ltv_pct": ltv_pct,
@@ -2727,6 +2735,7 @@ def summarize_debt_and_leverage(
                     "chain": m["chain"],
                     "protocol": f"{m['protocol']}*",
                     "collateral_usd": m["collateral_usd"],
+                    "collateral_breakdown": dict(m["collateral_breakdown"]),
                     "debt_usd": m["debt_usd"],
                     "ltv_pct": m["ltv_pct"],
                     "debt_tokens": m["debt_principal"],
@@ -3275,6 +3284,742 @@ def select_top_assets(
     return [x[2] for x in scored], sorted(set(hidden))
 
 
+DEFAULT_CGS_TARGET_LTV_PCT = Decimal("50")
+DEFAULT_CGS_MIN_HF = Decimal("1.3")
+DEFAULT_CGS_TARGET_HF = Decimal("1.5")
+DEFAULT_CGS_GM_TRIGGERS_PCT = (Decimal("7"), Decimal("15"), Decimal("30"))
+
+# Ориентировочные пороги ликвидации (Liquidation Threshold / LLTV) по протоколу и активу.
+# Можно переопределить точно для любого рынка в overrides.json -> cgs.liquidation_thresholds.
+DEFAULT_LIQUIDATION_THRESHOLDS: dict[str, dict[str, Decimal]] = {
+    "morpho": {"BTC": Decimal("0.86"), "ETH": Decimal("0.86"), "*": Decimal("0.86")},
+    "aave v3": {
+        "ETH": Decimal("0.825"),
+        "BTC": Decimal("0.78"),
+        "GOLD": Decimal("0.75"),
+        "STABLE": Decimal("0.78"),
+        "*": Decimal("0.75"),
+    },
+    "aave v2": {"ETH": Decimal("0.825"), "BTC": Decimal("0.75"), "*": Decimal("0.75")},
+    "jupiter lend": {
+        "JLP": Decimal("0.85"),
+        "SOL": Decimal("0.85"),
+        "BTC": Decimal("0.85"),
+        "ETH": Decimal("0.85"),
+        "*": Decimal("0.80"),
+    },
+    "kamino lend": {"SOL": Decimal("0.80"), "JLP": Decimal("0.80"), "*": Decimal("0.78")},
+    "fluid": {"BTC": Decimal("0.80"), "ETH": Decimal("0.85"), "*": Decimal("0.80")},
+    "compound": {"BTC": Decimal("0.77"), "ETH": Decimal("0.83"), "*": Decimal("0.78")},
+    "compound v3": {"BTC": Decimal("0.77"), "ETH": Decimal("0.83"), "*": Decimal("0.78")},
+    "spark": {"ETH": Decimal("0.825"), "BTC": Decimal("0.78"), "*": Decimal("0.75")},
+}
+
+KNOWN_CLMM_LP_HINTS = (
+    "uniswap",
+    "aerodrome",
+    "pancakeswap",
+    "raydium",
+    "orca",
+    "meteora",
+    "velodrome",
+    "camelot",
+    "sushiswap",
+    "balancer",
+    "curve",
+)
+
+GM_SYMBOL_ASSET_RE = re.compile(r"^GM:\s*([A-Z0-9]+)(?:/|$)", re.IGNORECASE)
+
+
+def parse_cgs_config(overrides: dict[str, Any]) -> dict[str, Any]:
+    """Параметры анализа Capital Growth System из overrides.json -> cgs."""
+    raw = overrides.get("cgs")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("cgs должен быть объектом с настройками Capital Growth System")
+
+    target_ltv_pct = to_decimal(raw.get("target_ltv_pct", DEFAULT_CGS_TARGET_LTV_PCT), Decimal("NaN"))
+    if not target_ltv_pct.is_finite() or not (ZERO < target_ltv_pct < Decimal("100")):
+        raise ValueError("cgs.target_ltv_pct должен быть числом в диапазоне (0, 100)")
+
+    min_hf = to_decimal(raw.get("min_hf", DEFAULT_CGS_MIN_HF), Decimal("NaN"))
+    if not min_hf.is_finite() or min_hf <= Decimal("1"):
+        raise ValueError("cgs.min_hf должен быть числом больше 1")
+
+    target_hf = to_decimal(raw.get("target_hf", DEFAULT_CGS_TARGET_HF), Decimal("NaN"))
+    if not target_hf.is_finite() or target_hf < min_hf:
+        raise ValueError("cgs.target_hf должен быть числом >= cgs.min_hf")
+
+    raw_triggers = raw.get("gm_triggers_pct", list(DEFAULT_CGS_GM_TRIGGERS_PCT))
+    if not isinstance(raw_triggers, list) or not raw_triggers:
+        raise ValueError("cgs.gm_triggers_pct должен быть непустым списком процентов")
+    gm_triggers_pct: list[Decimal] = []
+    for item in raw_triggers:
+        v = to_decimal(item, Decimal("NaN"))
+        if not v.is_finite() or not (ZERO < v < Decimal("100")):
+            raise ValueError(f"cgs.gm_triggers_pct: некорректный триггер {item!r}")
+        gm_triggers_pct.append(v)
+    gm_triggers_pct.sort()
+
+    raw_lts = raw.get("liquidation_thresholds") or {}
+    if not isinstance(raw_lts, dict):
+        raise ValueError("cgs.liquidation_thresholds должен быть объектом вида {'chain:protocol': 0.85}")
+    lt_overrides: dict[str, Decimal] = {}
+    for key, val in raw_lts.items():
+        norm_key = str(key).strip().lower()
+        v = to_decimal(val, Decimal("NaN"))
+        if not v.is_finite() or v <= ZERO:
+            raise ValueError(f"cgs.liquidation_thresholds[{key!r}]: ожидается положительное число")
+        if v > Decimal("1"):
+            v = v / Decimal("100")
+        if not (ZERO < v <= Decimal("1")):
+            raise ValueError(f"cgs.liquidation_thresholds[{key!r}]: значение должно быть в (0, 1] или (0, 100]")
+        lt_overrides[norm_key] = v
+
+    return {
+        "target_ltv_pct": target_ltv_pct,
+        "min_hf": min_hf,
+        "target_hf": target_hf,
+        "gm_triggers_pct": gm_triggers_pct,
+        "liquidation_thresholds": lt_overrides,
+    }
+
+
+def estimate_market_liquidation_threshold(
+    chain: str,
+    protocol: str,
+    collateral_breakdown: dict[str, Decimal],
+    lt_overrides: dict[str, Decimal],
+) -> tuple[Decimal, bool]:
+    """
+    Возвращает (weighted_lt, is_override) для лендинг-рынка.
+    Сначала проверяет точное переопределение в cgs.liquidation_thresholds ('chain:protocol' или 'protocol').
+    """
+    proto_clean = protocol.rstrip("*").strip().lower()
+    chain_l = chain.strip().lower()
+    for key in (f"{chain_l}:{proto_clean}", proto_clean):
+        if key in lt_overrides:
+            return lt_overrides[key], True
+
+    proto_table = DEFAULT_LIQUIDATION_THRESHOLDS.get(proto_clean, {})
+    default_lt = proto_table.get("*", Decimal("0.80"))
+
+    total_val = ZERO
+    weighted_sum = ZERO
+    for asset_key, val in collateral_breakdown.items():
+        if val <= ZERO:
+            continue
+        u = asset_key.upper()
+        if u in proto_table:
+            tok_lt = proto_table[u]
+        elif u in STABLECOIN_SYMBOLS or _canonical_stable_family(u) in {"USDT", "USDC"}:
+            tok_lt = proto_table.get("STABLE", default_lt)
+        else:
+            tok_lt = default_lt
+        weighted_sum += val * tok_lt
+        total_val += val
+
+    if total_val > ZERO:
+        return weighted_sum / total_val, False
+    return default_lt, False
+
+
+def _is_clmm_lp_protocol(protocol_lower: str) -> bool:
+    return protocol_lower in KNOWN_LP_APPS or any(h in protocol_lower for h in KNOWN_CLMM_LP_HINTS)
+
+
+def summarize_gm_layers(
+    txs: list[ParsedTx],
+    raw_positions: list[dict[str, Any]],
+    spot_prices: dict[str, Decimal],
+    symbol_map: dict[str, str],
+    contract_map: dict[str, str],
+    gm_triggers_pct: list[Decimal],
+    price_charts: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Реконструирует открытые слои GM-пулов (GMX V2) по методу FIFO из истории транзакций
+    и сопоставляет их с текущими позициями Zerion и триггерами CGS (-7% / -15% / -30%).
+    """
+    # 1. Текущие живые GMX-позиции (Zerion раскладывает GM-пул на 2 токена с общим pool_address)
+    live_pools: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in raw_positions:
+        attrs = item.get("attributes") or {}
+        pos_type = (attrs.get("position_type") or "wallet").lower()
+        if pos_type == "loan":
+            continue
+        protocol = str(attrs.get("protocol") or "")
+        if not protocol.lower().startswith("gmx"):
+            continue
+        chain = (((item.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "unknown").lower()
+        pool_addr = normalize_id(str(attrs.get("pool_address") or ""))
+        if not pool_addr:
+            continue
+        finfo = attrs.get("fungible_info") or {}
+        sym = (finfo.get("symbol") or "").strip().upper()
+        base = position_base_asset(finfo, chain, symbol_map, contract_map)
+        qty_obj = attrs.get("quantity") or {}
+        qty = to_decimal(qty_obj.get("numeric", qty_obj.get("float")))
+        val = to_decimal(attrs.get("value"))
+        price = to_decimal(attrs.get("price"))
+        rec = live_pools.setdefault(
+            (chain, pool_addr),
+            {
+                "chain": chain,
+                "pool_address": pool_addr,
+                "name": str(attrs.get("name") or f"{protocol} Pool"),
+                "live_usd": ZERO,
+                "tokens": {},
+                "underlying_base": None,
+                "live_underlying_price": ZERO,
+            },
+        )
+        rec["live_usd"] += val
+        if sym:
+            prev_q, prev_v = rec["tokens"].get(sym, (ZERO, ZERO))
+            rec["tokens"][sym] = (prev_q + qty, prev_v + val)
+        if sym not in STABLECOIN_SYMBOLS and _canonical_stable_family(sym) not in {"USDT", "USDC"}:
+            if base:
+                rec["underlying_base"] = base
+            elif sym:
+                rec["underlying_base"] = sym
+            if price > ZERO:
+                rec["live_underlying_price"] = price
+
+    # 2. Склеиваем пары депозитов и погашений GM для определения вложенной суммы и базового актива
+    keeper_fee_limit = Decimal("0.01")
+    dep_sends: list[tuple[int, ParsedTx, Decimal]] = []
+    dep_recvs: list[tuple[int, ParsedTx]] = []
+    red_sends: list[tuple[int, ParsedTx, str]] = []
+    red_recvs: list[tuple[int, ParsedTx]] = []
+
+    for idx, tx in enumerate(txs):
+        gm_out = [t for t in tx.transfers if t.direction == "out" and is_gm_token(t.symbol)]
+        gm_in = [t for t in tx.transfers if t.direction == "in" and is_gm_token(t.symbol)]
+        eth_out = [t for t in tx.transfers if t.direction == "out" and t.symbol.upper() == "ETH"]
+        tracked_out = [t for t in tx.transfers if t.direction == "out" and t.base_asset is not None]
+        tracked_in = [t for t in tx.transfers if t.direction == "in" and t.base_asset is not None]
+        other_out = [
+            t for t in tx.transfers
+            if t.direction == "out" and t.base_asset is None and not is_gm_token(t.symbol)
+        ]
+
+        if tx.operation_type == "send":
+            eth_fee_q = sum((t.quantity for t in eth_out), ZERO)
+            if gm_out and not gm_in:
+                pool_addr = gm_out[0].contract_address or gm_out[0].symbol.upper()
+                red_sends.append((idx, tx, pool_addr))
+            elif (
+                other_out
+                and not gm_out
+                and not gm_in
+                and eth_out
+                and eth_fee_q <= keeper_fee_limit
+                and len(tracked_out) == len(eth_out)
+            ):
+                dep_usd = sum((t.value_usd for t in other_out), ZERO)
+                dep_sends.append((idx, tx, dep_usd))
+        elif tx.operation_type == "receive":
+            if gm_in and not gm_out:
+                dep_recvs.append((idx, tx))
+            elif not gm_in and not gm_out and tracked_in:
+                red_recvs.append((idx, tx))
+
+    paired_deposit_by_recv: dict[int, tuple[ParsedTx, Decimal]] = {}
+    used_dep_sends: set[int] = set()
+    for r_idx, r_tx in dep_recvs:
+        best: tuple[float, int, ParsedTx, Decimal] | None = None
+        for s_idx, s_tx, dep_usd in dep_sends:
+            if s_idx in used_dep_sends or s_tx.chain != r_tx.chain:
+                continue
+            dt_s = (r_tx.mined_at - s_tx.mined_at).total_seconds()
+            if 0 <= dt_s <= 120 and (best is None or dt_s < best[0]):
+                best = (dt_s, s_idx, s_tx, dep_usd)
+        if best is not None:
+            _, s_idx, s_tx, dep_usd = best
+            used_dep_sends.add(s_idx)
+            paired_deposit_by_recv[r_idx] = (s_tx, dep_usd)
+
+    inferred_base_by_pool: dict[tuple[str, str], str] = {}
+    used_red_recvs: set[int] = set()
+    for s_idx, s_tx, pool_addr in red_sends:
+        best_r: tuple[float, int, ParsedTx] | None = None
+        for r_idx, r_tx in red_recvs:
+            if r_idx in used_red_recvs or r_tx.chain != s_tx.chain:
+                continue
+            dt_s = (r_tx.mined_at - s_tx.mined_at).total_seconds()
+            if 0 <= dt_s <= 120 and (best_r is None or dt_s < best_r[0]):
+                best_r = (dt_s, r_idx, r_tx)
+        if best_r is not None:
+            _, r_idx, r_tx = best_r
+            used_red_recvs.add(r_idx)
+            # Исключаем dust refund ETH кипера
+            candidates = [
+                t for t in r_tx.transfers
+                if t.direction == "in" and t.base_asset and not (t.symbol.upper() == "ETH" and t.quantity <= keeper_fee_limit)
+            ]
+            if candidates:
+                top_tr = max(candidates, key=lambda t: t.value_usd)
+                if top_tr.base_asset:
+                    inferred_base_by_pool[(s_tx.chain, pool_addr)] = top_tr.base_asset
+
+    # 3. FIFO-слои по каждому (chain, gm_contract)
+    lots_by_pool: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    symbol_by_pool: dict[tuple[str, str], str] = {}
+    for idx, tx in enumerate(txs):
+        for tr in tx.transfers:
+            if not is_gm_token(tr.symbol):
+                continue
+            pool_addr = tr.contract_address or tr.symbol.upper()
+            pkey = (tx.chain, pool_addr)
+            symbol_by_pool.setdefault(pkey, tr.symbol)
+            if tr.direction == "in":
+                paired_tx: ParsedTx | None = None
+                if idx in paired_deposit_by_recv:
+                    paired_tx, dep_usd = paired_deposit_by_recv[idx]
+                else:
+                    non_gm_out = [
+                        x for x in tx.transfers
+                        if x.direction == "out" and not is_gm_token(x.symbol)
+                        and not (x.symbol.upper() == "ETH" and x.quantity <= keeper_fee_limit)
+                    ]
+                    dep_usd = sum((x.value_usd for x in non_gm_out), ZERO)
+                lots_by_pool.setdefault(pkey, []).append(
+                    {
+                        "opened_at": tx.mined_at,
+                        "tx_hash": tx.tx_hash,
+                        "gm_qty_orig": tr.quantity,
+                        "gm_qty_rem": tr.quantity,
+                        "cost_usd_orig": dep_usd,
+                        "tx": tx,
+                        "paired_tx": paired_tx,
+                    }
+                )
+            elif tr.direction == "out":
+                rem_to_consume = tr.quantity
+                pool_lots = lots_by_pool.get(pkey) or []
+                while rem_to_consume > Decimal("0.000001") and pool_lots:
+                    head = pool_lots[0]
+                    take = min(head["gm_qty_rem"], rem_to_consume)
+                    head["gm_qty_rem"] -= take
+                    rem_to_consume -= take
+                    if head["gm_qty_rem"] <= Decimal("0.000001"):
+                        pool_lots.pop(0)
+
+    tx_price_fallback = collect_tx_price_points(txs)
+    charts = price_charts or {}
+
+    def find_entry_price(base: str | None, lot: dict[str, Any]) -> Decimal | None:
+        if not base:
+            return None
+        for src_tx in (lot["tx"], lot["paired_tx"]):
+            if src_tx is None:
+                continue
+            for t in src_tx.transfers:
+                if t.base_asset == base:
+                    if t.price_usd is not None and t.price_usd > ZERO:
+                        return t.price_usd
+                    if t.quantity > ZERO and t.value_usd > ZERO:
+                        return t.value_usd / t.quantity
+        chart_pts = (charts.get(base) or {}).get("points") or []
+        p = lookup_price_at(chart_pts, lot["opened_at"], 36 * 3600)
+        if p is not None and p > ZERO:
+            return p
+        p = lookup_price_at(tx_price_fallback.get(base) or [], lot["opened_at"], 14 * 86400)
+        if p is not None and p > ZERO:
+            return p
+        return None
+
+    all_pool_keys = sorted(set(live_pools.keys()) | set(lots_by_pool.keys()))
+    result: list[dict[str, Any]] = []
+    for pkey in all_pool_keys:
+        chain, pool_addr = pkey
+        live = live_pools.get(pkey)
+        open_lots = [l for l in (lots_by_pool.get(pkey) or []) if l["gm_qty_rem"] > Decimal("0.01")]
+        total_gm = sum((l["gm_qty_rem"] for l in open_lots), ZERO)
+        live_usd = live["live_usd"] if live else ZERO
+        if total_gm <= Decimal("0.01") and live_usd < Decimal("1"):
+            continue
+
+        underlying_base = (live["underlying_base"] if live else None) or inferred_base_by_pool.get(pkey)
+        if not underlying_base:
+            m_sym = GM_SYMBOL_ASSET_RE.match(symbol_by_pool.get(pkey, ""))
+            if m_sym:
+                underlying_base = symbol_map.get(m_sym.group(1).upper(), m_sym.group(1).upper())
+
+        spot = ZERO
+        if live and live["live_underlying_price"] > ZERO:
+            spot = live["live_underlying_price"]
+        elif underlying_base:
+            spot = spot_prices.get(underlying_base, ZERO)
+
+        pool_name = (
+            live["name"]
+            if live
+            else (f"GMX V2 {underlying_base}/USDC" if underlying_base else f"GMX V2 ({pool_addr[:10]}...)")
+        )
+
+        layers_out: list[dict[str, Any]] = []
+        for lot in open_lots:
+            ratio = (lot["gm_qty_rem"] / lot["gm_qty_orig"]) if lot["gm_qty_orig"] > ZERO else ZERO
+            cost_rem = lot["cost_usd_orig"] * ratio
+            entry_p = find_entry_price(underlying_base, lot)
+            chg_pct = ((spot / entry_p - Decimal("1")) * Decimal("100")) if (entry_p and entry_p > ZERO and spot > ZERO) else None
+            triggers: list[dict[str, Any]] = []
+            if entry_p and entry_p > ZERO:
+                for drop_pct in gm_triggers_pct:
+                    trig_p = entry_p * (Decimal("1") - drop_pct / Decimal("100"))
+                    triggers.append(
+                        {
+                            "drop_pct": drop_pct,
+                            "price": trig_p,
+                            "hit": spot > ZERO and spot <= trig_p,
+                        }
+                    )
+            layers_out.append(
+                {
+                    "opened_at": lot["opened_at"].strftime("%Y-%m-%d"),
+                    "gm_qty_rem": lot["gm_qty_rem"],
+                    "gm_qty_orig": lot["gm_qty_orig"],
+                    "cost_usd_rem": cost_rem,
+                    "entry_price": entry_p,
+                    "price_change_pct": chg_pct,
+                    "triggers": triggers,
+                    "tx_hash": lot["tx_hash"],
+                }
+            )
+
+        result.append(
+            {
+                "chain": chain,
+                "pool_address": pool_addr,
+                "name": pool_name,
+                "underlying_base": underlying_base,
+                "spot_price": spot,
+                "total_gm_qty": total_gm,
+                "live_usd": live_usd,
+                "tokens": dict(live["tokens"]) if live else {},
+                "layers": layers_out,
+            }
+        )
+
+    result.sort(key=lambda r: (-r["live_usd"], r["chain"], r["name"]))
+    return result
+
+
+def summarize_cgs(
+    txs: list[ParsedTx],
+    raw_positions: list[dict[str, Any]],
+    debt_summary: dict[str, Any],
+    spot_prices: dict[str, Decimal],
+    symbol_map: dict[str, str],
+    contract_map: dict[str, str],
+    cgs_config: dict[str, Any],
+    price_charts: dict[str, Any] | None = None,
+    pending_bridges: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Рассчитывает аналитику по модели Capital Growth System (CGS):
+    - распределение активов по 3 зонам (Growth / Yield / Stability + кошелёк);
+    - ориентировочный Health Factor, запас до ликвидации и план погашения по каждому рынку;
+    - открытые FIFO-слои GM-пулов (GMX V2) и триггеры падения (-7% / -15% / -30%).
+    """
+    active_debt_keys: set[tuple[str, str]] = {
+        (m["chain"].lower(), m["protocol"].rstrip("*").strip().lower())
+        for m in (debt_summary.get("active_debt_markets") or [])
+    }
+
+    # Определяем пулы ликвидности с волатильными активами (чтобы обе половины пары BTC/USDC попали в Yield,
+    # а чисто стейбловые пулы USDC/USDT — в Stability).
+    volatile_pool_keys: set[tuple[str, str, str]] = set()
+    for item in raw_positions:
+        attrs = item.get("attributes") or {}
+        if (attrs.get("position_type") or "wallet").lower() == "loan":
+            continue
+        pool_addr = normalize_id(str(attrs.get("pool_address") or ""))
+        if not pool_addr:
+            continue
+        chain = (((item.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "unknown").lower()
+        proto_l = str(attrs.get("protocol") or "wallet").lower()
+        sym = ((attrs.get("fungible_info") or {}).get("symbol") or "").strip().upper()
+        if sym and sym not in STABLECOIN_SYMBOLS and _canonical_stable_family(sym) not in {"USDT", "USDC"}:
+            volatile_pool_keys.add((chain, proto_l, pool_addr))
+
+    growth_usd = ZERO
+    yield_gm_usd = ZERO
+    yield_lp_usd = ZERO
+    yield_other_usd = ZERO
+    stability_wallet_usd = ZERO
+    stability_defi_usd = ZERO
+    wallet_other_usd = ZERO
+
+    for item in raw_positions:
+        attrs = item.get("attributes") or {}
+        pos_type = (attrs.get("position_type") or "wallet").lower()
+        if pos_type == "loan":
+            continue
+        value = to_decimal(attrs.get("value"))
+        if value <= ZERO:
+            continue
+        chain = (((item.get("relationships") or {}).get("chain") or {}).get("data") or {}).get("id", "unknown").lower()
+        proto_l = str(attrs.get("protocol") or "wallet").lower()
+        sym = ((attrs.get("fungible_info") or {}).get("symbol") or "").strip().upper()
+        pool_addr = normalize_id(str(attrs.get("pool_address") or ""))
+        is_stable = sym in STABLECOIN_SYMBOLS or _canonical_stable_family(sym) in {"USDT", "USDC"}
+
+        if (chain, proto_l) in active_debt_keys and pos_type in {"deposit", "staked", "locked"}:
+            growth_usd += value
+        elif proto_l.startswith("gmx"):
+            yield_gm_usd += value
+        elif _is_clmm_lp_protocol(proto_l) or pos_type in {"liquidity", "lp"}:
+            if is_stable and (not pool_addr or (chain, proto_l, pool_addr) not in volatile_pool_keys):
+                stability_defi_usd += value
+            else:
+                yield_lp_usd += value
+        elif is_stable:
+            if pos_type == "wallet":
+                stability_wallet_usd += value
+            else:
+                stability_defi_usd += value
+        elif proto_l != "wallet" and pos_type in {"deposit", "staked", "locked"}:
+            if proto_l in KNOWN_LENDING_APPS:
+                growth_usd += value
+            else:
+                yield_other_usd += value
+        else:
+            wallet_other_usd += value
+
+    # Неиндексируемые лендинги (например, Solana Jupiter Lend)
+    growth_usd += to_decimal(debt_summary.get("unindexed_collateral_usd"))
+
+    # Активы в пути в каноническом L2->L1 мосту
+    for pb in pending_bridges or []:
+        pb_qty = to_decimal(pb.get("quantity"))
+        if pb_qty <= ZERO:
+            continue
+        pb_base = pb.get("base_asset")
+        pb_sym = (pb.get("symbol") or "").upper()
+        if pb_base:
+            pb_val = pb_qty * spot_prices.get(pb_base, ZERO)
+            if pb_val <= ZERO:
+                pb_val = to_decimal(pb.get("value_usd"))
+        else:
+            pb_val = to_decimal(pb.get("value_usd"))
+            if pb_val <= ZERO:
+                pb_val = pb_qty
+        if pb_sym in STABLECOIN_SYMBOLS or _canonical_stable_family(pb_sym) in {"USDT", "USDC"}:
+            stability_defi_usd += pb_val
+        else:
+            wallet_other_usd += pb_val
+
+    yield_total_usd = yield_gm_usd + yield_lp_usd + yield_other_usd
+    stability_total_usd = stability_wallet_usd + stability_defi_usd
+    gross_usd = debt_summary.get("gross_assets_usd", ZERO)
+    total_debt_usd = debt_summary.get("total_debt_usd", ZERO)
+
+    target_ltv_pct = cgs_config["target_ltv_pct"]
+    min_hf = cgs_config["min_hf"]
+    target_hf = cgs_config["target_hf"]
+    lt_overrides = cgs_config["liquidation_thresholds"]
+
+    market_risks: list[dict[str, Any]] = []
+    total_repay_to_target_hf = ZERO
+    total_repay_to_target_ltv_markets = ZERO
+    active_col_total = ZERO
+
+    for m in debt_summary.get("active_debt_markets") or []:
+        col = m["collateral_usd"]
+        debt = m["debt_usd"]
+        active_col_total += col
+        lt, lt_is_override = estimate_market_liquidation_threshold(
+            m["chain"],
+            m["protocol"],
+            m.get("collateral_breakdown") or {},
+            lt_overrides,
+        )
+        est_hf = ((col * lt) / debt) if debt > ZERO else ZERO
+        drop_to_liq_pct = max(ZERO, (Decimal("1") - Decimal("1") / est_hf) * Decimal("100")) if est_hf > ZERO else ZERO
+        repay_hf = max(ZERO, debt - (col * lt) / target_hf)
+        repay_ltv = max(ZERO, debt - col * (target_ltv_pct / Decimal("100")))
+        total_repay_to_target_hf += repay_hf
+        total_repay_to_target_ltv_markets += repay_ltv
+
+        if est_hf < min_hf:
+            status = "CRIT"
+        elif est_hf < target_hf or m["ltv_pct"] > target_ltv_pct:
+            status = "WARN"
+        else:
+            status = "OK"
+
+        market_risks.append(
+            {
+                "chain": m["chain"],
+                "protocol": m["protocol"],
+                "collateral_usd": col,
+                "debt_usd": debt,
+                "ltv_pct": m["ltv_pct"],
+                "est_lt": lt,
+                "lt_is_override": lt_is_override,
+                "est_hf": est_hf,
+                "drop_to_liq_pct": drop_to_liq_pct,
+                "repay_to_target_hf": repay_hf,
+                "repay_to_target_ltv": repay_ltv,
+                "status": status,
+                "is_estimated": bool(m.get("is_estimated")),
+            }
+        )
+
+    market_risks.sort(key=lambda r: (r["est_hf"], -r["ltv_pct"]))
+
+    coll_ltv_pct = (total_debt_usd / active_col_total * Decimal("100")) if active_col_total > ZERO else ZERO
+    target_ltv_frac = target_ltv_pct / Decimal("100")
+    net_repay_to_target_ltv = max(ZERO, total_debt_usd - active_col_total * target_ltv_frac)
+    rally_to_target_ltv_pct = (
+        max(ZERO, (total_debt_usd / (active_col_total * target_ltv_frac) - Decimal("1")) * Decimal("100"))
+        if active_col_total > ZERO and target_ltv_frac > ZERO
+        else ZERO
+    )
+
+    gm_pools = summarize_gm_layers(
+        txs=txs,
+        raw_positions=raw_positions,
+        spot_prices=spot_prices,
+        symbol_map=symbol_map,
+        contract_map=contract_map,
+        gm_triggers_pct=cgs_config["gm_triggers_pct"],
+        price_charts=price_charts,
+    )
+
+    return {
+        "config": cgs_config,
+        "gross_assets_usd": gross_usd,
+        "total_debt_usd": total_debt_usd,
+        "zones": {
+            "growth_usd": growth_usd,
+            "yield_total_usd": yield_total_usd,
+            "yield_gm_usd": yield_gm_usd,
+            "yield_lp_usd": yield_lp_usd,
+            "yield_other_usd": yield_other_usd,
+            "stability_total_usd": stability_total_usd,
+            "stability_wallet_usd": stability_wallet_usd,
+            "stability_defi_usd": stability_defi_usd,
+            "wallet_other_usd": wallet_other_usd,
+            "yield_vs_debt_pct": (yield_total_usd / total_debt_usd * Decimal("100")) if total_debt_usd > ZERO else ZERO,
+            "collateral_ltv_pct": coll_ltv_pct,
+        },
+        "market_risks": market_risks,
+        "total_repay_to_target_hf": total_repay_to_target_hf,
+        "total_repay_to_target_ltv_markets": total_repay_to_target_ltv_markets,
+        "net_repay_to_target_ltv": net_repay_to_target_ltv,
+        "rally_to_target_ltv_pct": rally_to_target_ltv_pct,
+        "gm_pools": gm_pools,
+    }
+
+
+def print_cgs_summary(cgs: dict[str, Any]) -> None:
+    gross = cgs["gross_assets_usd"]
+    if gross <= ZERO:
+        return
+    cfg = cgs["config"]
+    z = cgs["zones"]
+    debt = cgs["total_debt_usd"]
+    min_hf = cfg["min_hf"]
+    target_hf = cfg["target_hf"]
+    target_ltv = cfg["target_ltv_pct"]
+
+    def fmt_share(val: Decimal) -> str:
+        pct = val * Decimal("100") / gross
+        return "<0.01%" if ZERO < pct < Decimal("0.005") else f"{pct:.2f}%"
+
+    print("\n" + "-" * 72)
+    print("АНАЛИТИКА CAPITAL GROWTH SYSTEM (CGS)")
+    print("-" * 72)
+    print("  1. Зоны портфеля (от Gross Assets):")
+    print(f"    Growth (залоги)      ${z['growth_usd']:>11,.2f}  ({fmt_share(z['growth_usd']):>7})  LTV залогов: {z['collateral_ltv_pct']:.1f}% (цель ≤{target_ltv:.0f}%)")
+    yield_detail = f"GM ${z['yield_gm_usd']:,.0f}, CLMM/LP ${z['yield_lp_usd']:,.0f}"
+    if z["yield_other_usd"] >= Decimal("1"):
+        yield_detail += f", проч. ${z['yield_other_usd']:,.0f}"
+    debt_cov = f" | {z['yield_vs_debt_pct']:.1f}% от долга" if debt > ZERO else ""
+    print(f"    Yield (GM/CLMM)      ${z['yield_total_usd']:>11,.2f}  ({fmt_share(z['yield_total_usd']):>7})  {yield_detail}{debt_cov}")
+    stab_detail = f"кошелёк ${z['stability_wallet_usd']:,.0f}, DeFi ${z['stability_defi_usd']:,.0f}"
+    print(f"    Stability (стейблы)  ${z['stability_total_usd']:>11,.2f}  ({fmt_share(z['stability_total_usd']):>7})  {stab_detail}")
+    if z["wallet_other_usd"] >= Decimal("0.01"):
+        print(f"    Кошелёк / Прочее     ${z['wallet_other_usd']:>11,.2f}  ({fmt_share(z['wallet_other_usd']):>7})")
+
+    markets = cgs.get("market_risks") or []
+    if markets:
+        print(f"\n  2. Запас до ликвидации и погашение (цель HF {target_hf:.2f} / LTV {target_ltv:.0f}%):")
+        print(
+            f"    {'Рынок':<24} | {'LTV':>5} | {'LT':>4} | {'HF*':>5} | "
+            f"{'Запас':>6} | {'До HF' + f'{target_hf:.2f}':>9} | {'До LTV' + f'{target_ltv:.0f}%':>9} | Статус"
+        )
+        crit_count = 0
+        for m in markets:
+            label = f"{m['chain']} / {m['protocol']}"
+            lt_pct = m["est_lt"] * Decimal("100")
+            lt_s = f"{lt_pct:.0f}%" if m["lt_is_override"] else f"~{lt_pct:.0f}%"
+            hf_s = f"{m['est_hf']:.2f}"
+            margin_s = f"-{m['drop_to_liq_pct']:.1f}%"
+            rep_hf_s = f"${m['repay_to_target_hf']:,.0f}" if m["repay_to_target_hf"] > ZERO else "$0"
+            rep_ltv_s = f"${m['repay_to_target_ltv']:,.0f}" if m["repay_to_target_ltv"] > ZERO else "$0"
+            if m["status"] == "CRIT":
+                st_s = f"!! HF<{min_hf:.1f}"
+                crit_count += 1
+            elif m["status"] == "WARN":
+                st_s = "Осторожно"
+            else:
+                st_s = "OK"
+            print(
+                f"    {label:<24} | {m['ltv_pct']:>4.1f}% | {lt_s:>4} | {hf_s:>5} | "
+                f"{margin_s:>6} | {rep_hf_s:>9} | {rep_ltv_s:>9} | {st_s}"
+            )
+        print(
+            f"    Итого погасить по рынкам: до HF {target_hf:.2f} -> ${cgs['total_repay_to_target_hf']:,.0f} | "
+            f"до LTV {target_ltv:.0f}% -> ${cgs['total_repay_to_target_ltv_markets']:,.0f}"
+        )
+        if cgs["net_repay_to_target_ltv"] > ZERO:
+            print(
+                f"    Общий LTV залогов до {target_ltv:.0f}%: погасить ${cgs['net_repay_to_target_ltv']:,.0f} "
+                f"(или рост залогов на +{cgs['rally_to_target_ltv_pct']:.1f}%)"
+            )
+        if crit_count:
+            print(f"    ! На {crit_count} рынках оц. HF < {min_hf:.1f}: по правилам CGS не наращивать долг, приоритет — погашение.")
+        print("    * LT/HF оценочные; точные LT можно задать в overrides.json -> cgs.liquidation_thresholds.")
+
+    gm_pools = cgs.get("gm_pools") or []
+    print("\n  3. Открытые слои GM-пулов (GMX V2, FIFO) и триггеры CGS:")
+    if not gm_pools:
+        print("    Открытых GM-пулов не найдено.")
+    else:
+        for pool in gm_pools:
+            tok_parts = [f"{q:.4f} {sym}" for sym, (q, _) in sorted(pool["tokens"].items())]
+            tok_str = f" ({' + '.join(tok_parts)})" if tok_parts else ""
+            gm_str = f"{pool['total_gm_qty']:.2f} GM" if pool["total_gm_qty"] > ZERO else "GM н/д"
+            print(f"    {pool['name']} [{pool['chain']}]: {gm_str} | тек. ${pool['live_usd']:,.2f}{tok_str}")
+            for layer in pool["layers"]:
+                base = pool["underlying_base"] or "актив"
+                if layer["entry_price"] is not None and pool["spot_price"] > ZERO:
+                    chg_s = f"{layer['price_change_pct']:+.1f}%" if layer["price_change_pct"] is not None else "н/д"
+                    px_str = f"{base} ${layer['entry_price']:,.2f} -> ${pool['spot_price']:,.2f} ({chg_s})"
+                else:
+                    px_str = f"{base} цена входа н/д"
+                cost_str = f"вход ~${layer['cost_usd_rem']:,.0f}" if layer["cost_usd_rem"] > ZERO else "вход н/д"
+                orig_note = (
+                    f" (ост. от {layer['gm_qty_orig']:.2f})"
+                    if abs(layer["gm_qty_orig"] - layer["gm_qty_rem"]) > Decimal("0.01")
+                    else ""
+                )
+                print(f"      слой {layer['opened_at']}: {layer['gm_qty_rem']:.2f} GM{orig_note} | {cost_str} | {px_str}")
+                if layer["triggers"]:
+                    trig_parts = [
+                        f"-{t['drop_pct']:.0f}% (${t['price']:,.0f}{'✓' if t['hit'] else ''})"
+                        for t in layer["triggers"]
+                    ]
+                    print(f"        триггеры: {', '.join(trig_parts)}")
+
+
 def parse_target_weights(overrides: dict[str, Any], symbol_map: dict[str, str]) -> dict[str, Decimal]:
     """Цели в процентах. Порядок ключей задаёт порядок строк в отчёте."""
     raw = overrides.get("target_weights_pct", {})
@@ -3349,6 +4094,7 @@ def print_report(
     min_usd: Decimal = Decimal("100"),
     period_perf: dict[str, Any] | None = None,
     target_weights: dict[str, Decimal] | None = None,
+    cgs_summary: dict[str, Any] | None = None,
 ) -> None:
     ordered_bases, hidden_bases = select_top_assets(
         states=states,
@@ -3504,6 +4250,9 @@ def print_report(
 
         if debt_summary.get("estimated_unindexed_markets"):
             print("  * Оценка залога и тела долга по истории tx (Zerion /positions не индексирует Solana DeFi).")
+
+    if cgs_summary:
+        print_cgs_summary(cgs_summary)
 
     if period_perf and period_perf.get("portfolio_rows"):
         print("\n" + "-" * 72)
@@ -3684,6 +4433,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Не запрашивать графики цен и не выводить таблицу результатов за 24ч/7д/30д/1г",
     )
     p.add_argument(
+        "--no-cgs",
+        action="store_true",
+        help="Не выводить блок аналитики Capital Growth System (зоны, оценка HF, слои GM-пулов)",
+    )
+    p.add_argument(
         "--bridge-window",
         type=int,
         default=120,
@@ -3735,6 +4489,7 @@ def main() -> int:
         symbol_map[sym.upper()] = base.upper()
     try:
         target_weights = parse_target_weights(overrides, symbol_map)
+        cgs_config = parse_cgs_config(overrides)
     except ValueError as exc:
         print(f"Ошибка в {overrides_path}: {exc}", file=sys.stderr)
         return 1
@@ -4046,6 +4801,20 @@ def main() -> int:
                 ref_dt=ref_dt,
             )
 
+    cgs_summary: dict[str, Any] | None = None
+    if not args.no_cgs and debt_summary:
+        cgs_summary = summarize_cgs(
+            txs=parsed_txs,
+            raw_positions=filtered_positions,
+            debt_summary=debt_summary,
+            spot_prices=spot_prices,
+            symbol_map=symbol_map,
+            contract_map=contract_map,
+            cgs_config=cgs_config,
+            price_charts=cached_price_charts,
+            pending_bridges=pending_bridges,
+        )
+
     csv_path = Path(args.csv_out)
     write_ledger_csv(csv_path, ledger)
     print(f"Детальный лог операций сохранен в: {csv_path}", file=sys.stderr)
@@ -4063,6 +4832,7 @@ def main() -> int:
         min_usd=min_usd,
         period_perf=period_perf,
         target_weights=target_weights,
+        cgs_summary=cgs_summary,
     )
     return 0
 

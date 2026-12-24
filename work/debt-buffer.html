@@ -1,0 +1,77 @@
+<div id="debt-buffer-26" lang="ru" class="tabular-nums">
+  <h3>Запас до ликвидации одной позиции</h3>
+  <div class="text-small text-muted">Пример по Morpho · цель HF 1,50 · неизменный долг в долларах после платежа</div>
+  <div class="viz-controls">
+    <label class="form-label">Долг до платежа, $
+      <input class="form-control" type="number" step="any" min="0.01" value="13154.27" id="buffer-debt">
+    </label>
+    <label class="form-label">Health Factor (HF) до платежа
+      <input class="form-control" type="number" step="any" min="0.001" value="1.2673" id="buffer-hf">
+    </label>
+  </div>
+  <label class="form-label">Платёж из взноса · <output id="buffer-usd"></output>
+    <input class="form-range" type="range" min="0" max="2000" step="50" value="2000" id="buffer-pay">
+  </label>
+  <div id="buffer-warning" role="alert" class="text-destructive"></div>
+  <div id="buffer-result" aria-live="polite">
+    <table class="table table-sm">
+      <thead><tr><th>Показатель</th><th class="text-end">Сейчас</th><th class="text-end">После</th></tr></thead>
+      <tbody>
+        <tr><td>Долг</td><td class="text-end" id="buffer-before"></td><td class="text-end" id="buffer-after"></td></tr>
+        <tr><td>HF</td><td class="text-end" id="buffer-old"></td><td class="text-end" id="buffer-new"></td></tr>
+        <tr><td>Допустимое падение залога до HF 1</td><td class="text-end" id="buffer-start"></td><td class="text-end" id="buffer-end"></td></tr>
+      </tbody>
+    </table>
+    <div>Ещё погасить до HF 1,50 после платежа · <strong id="buffer-left"></strong></div>
+    <div class="text-small text-muted">При одинаковом падении всех активов залога, без комиссий и новых процентов</div>
+  </div>
+</div>
+<script>
+(() => {
+  const root = document.getElementById("debt-buffer-26")
+  const el = key => root.querySelector("#buffer-" + key)
+  const put = (key, value) => { el(key).textContent = value }
+  const money = n => "$" + n.toLocaleString("ru-RU", {maximumFractionDigits:2})
+  const fmt = n => n.toLocaleString("ru-RU", {minimumFractionDigits:3, maximumFractionDigits:3})
+  const margin = h => Math.max(0,100*(1-1/h)).toLocaleString("ru-RU", {maximumFractionDigits:1}) + " %"
+  const defaults = {debt:13154.27, hf:1.2673, pay:2000}
+  function draw(save) {
+    const debt = el("debt").valueAsNumber
+    const hf = el("hf").valueAsNumber
+    const pay = el("pay").valueAsNumber
+    put("usd",money(pay))
+    const error = !(debt >= 0.01 && hf >= 0.001) ? "Укажите долг и HF больше нуля." :
+      hf <= 1 ? "HF уже на пороге ликвидации или ниже. Сверьте позицию в протоколе немедленно." : ""
+    put("warning", error)
+    el("result").hidden = !!error
+    if (error) return
+    const after = Math.max(0, debt-pay)
+    const weighted = debt*hf
+    put("before",money(debt))
+    put("after",money(after))
+    put("old",fmt(hf))
+    put("new",after ? fmt(weighted/after) : "Погашено")
+    put("start",margin(hf))
+    put("end",after ? margin(weighted/after) : "—")
+    put("left",money(Math.ceil(Math.max(0,after-weighted/1.5)*100)/100))
+    if (save && window.openai?.setWidgetState) {
+      window.openai.setWidgetState({modelContent:{debt,hf,pay},privateContent:null}).catch(() => {})
+    }
+  }
+  function restore(state) {
+    for (const key of Object.keys(defaults)) {
+      const field = el(key)
+      const x = state?.modelContent?.[key]
+      const value = Number.isFinite(x) && x >= Number(field.min) && (key !== "pay" || x <= 2000) ? x : defaults[key]
+      if (field.valueAsNumber !== value) field.value = value
+    }
+    draw(false)
+  }
+  root.addEventListener("input", () => draw(true))
+  window.addEventListener("openai:set_globals", ({detail}) => {
+    const g = detail?.globals
+    if (g && "widgetState" in g) restore(g.widgetState)
+  })
+  restore(window.openai?.widgetState)
+})()
+</script>
